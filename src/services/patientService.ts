@@ -110,24 +110,35 @@ export async function createPatientRecord(
 
     // Direct Supabase fallback if API route was unreachable
     if (isSupabaseConfigured()) {
-      const { data: directInsert, error: directErr } = await supabase
+      const { data: sessionData } = await supabase.auth.getSession();
+      const userId = sessionData?.session?.user?.id;
+      const baseRow = {
+        patient_id: patient.id || `PX-${Date.now().toString().slice(-4)}`,
+        name: patient.fullName,
+        age: patient.age || 45,
+        gender: patient.gender || 'Male',
+        phone: patient.phoneNumber || '',
+        diabetes_duration: patient.diabetesDurationYears || 0,
+        known_dr: patient.knownDR === 'Yes',
+      };
+      const rowWithCreator = userId ? { ...baseRow, created_by: userId } : baseRow;
+      let { data: directInsert, error: directErr } = await supabase
         .from('patients')
-        .insert([
-          {
-            patient_id: patient.id || `PX-${Date.now().toString().slice(-4)}`,
-            name: patient.fullName,
-            age: patient.age || 45,
-            gender: patient.gender || 'Male',
-            phone: patient.phoneNumber || '',
-            diabetes_duration: patient.diabetesDurationYears || 0,
-            known_dr: patient.knownDR === 'Yes',
-          },
-        ])
+        .insert([rowWithCreator])
         .select()
         .single();
 
+      if (directErr && userId && (directErr.code === '23503' || directErr.code === 'PGRST204' || directErr.message?.includes('created_by'))) {
+        const retry = await supabase.from('patients').insert([baseRow]).select().single();
+        directInsert = retry.data;
+        directErr = retry.error;
+      }
+
       if (!directErr && directInsert) {
         return { success: true, data: directInsert };
+      }
+      if (directErr) {
+        console.error('[createPatientRecord] Direct Supabase insert failed:', directErr);
       }
     }
 

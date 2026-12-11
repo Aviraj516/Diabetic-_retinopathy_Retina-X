@@ -53,20 +53,57 @@ SUPABASE_ANON_KEY = (
     ""
 ).strip()
 
-def get_supabase_headers():
-    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+def _extract_bearer_token(req=None):
+    try:
+        from flask import has_request_context, request as flask_request
+        target_req = req if req is not None else (flask_request if has_request_context() else None)
+        if target_req is None:
+            return ""
+        auth_header = (target_req.headers.get("Authorization") or "").strip()
+        if auth_header.lower().startswith("bearer "):
+            return auth_header[7:].strip()
+    except Exception:
+        pass
+    return ""
+
+def get_supabase_headers(req=None):
+    if not SUPABASE_URL:
         return None
-    return {
-        "apikey": SUPABASE_SERVICE_ROLE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
-        "Content-Type": "application/json",
-    }
+    if SUPABASE_SERVICE_ROLE_KEY:
+        return {
+            "apikey": SUPABASE_SERVICE_ROLE_KEY,
+            "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+            "Content-Type": "application/json",
+        }
+    token = _extract_bearer_token(req)
+    if SUPABASE_ANON_KEY and token:
+        return {
+            "apikey": SUPABASE_ANON_KEY,
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+    return None
 
 def resolve_doctor_id(req):
     doc_id = (req.form.get("doctorId") or req.args.get("doctorId") or "").strip()
     if doc_id and re.match(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', doc_id, re.I):
         return doc_id
-    headers = get_supabase_headers()
+    token = _extract_bearer_token(req)
+    if SUPABASE_URL and token and (SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY):
+        try:
+            u_resp = requests.get(
+                f"{SUPABASE_URL}/auth/v1/user",
+                headers={
+                    "apikey": SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {token}",
+                },
+                timeout=3,
+            )
+            if u_resp.status_code == 200 and u_resp.json().get("id"):
+                return u_resp.json()["id"]
+        except Exception:
+            pass
+    headers = get_supabase_headers(req)
     if headers and SUPABASE_URL:
         try:
             d_resp = requests.get(f"{SUPABASE_URL}/rest/v1/profiles?select=id&order=created_at.asc&limit=1", headers=headers, timeout=3)
@@ -75,6 +112,35 @@ def resolve_doctor_id(req):
         except Exception:
             pass
     return "7475e1f4-b285-4d5e-a375-867069e5e848"
+
+def supabase_insert_patient(headers, payload, req=None):
+    """Insert a patient row into public.patients, attaching created_by when available and retrying without it on schema/FK mismatch."""
+    insert_payload = dict(payload)
+    if req is not None and "created_by" not in insert_payload:
+        creator_id = resolve_doctor_id(req)
+        if creator_id and creator_id != "7475e1f4-b285-4d5e-a375-867069e5e848":
+            insert_payload["created_by"] = creator_id
+
+    post_resp = requests.post(
+        f"{SUPABASE_URL}/rest/v1/patients",
+        headers={**headers, "Prefer": "return=representation"},
+        json=insert_payload,
+        timeout=5,
+    )
+    if post_resp.status_code not in [200, 201] and "created_by" in insert_payload:
+        err_txt = post_resp.text or ""
+        if "created_by" in err_txt or "23503" in err_txt or "PGRST204" in err_txt:
+            retry_payload = dict(payload)
+            post_resp = requests.post(
+                f"{SUPABASE_URL}/rest/v1/patients",
+                headers={**headers, "Prefer": "return=representation"},
+                json=retry_payload,
+                timeout=5,
+            )
+    if post_resp.status_code in [200, 201] and post_resp.json():
+        return post_resp.json()[0], None
+    print(f"[Supabase] Insert patient error {post_resp.status_code}: {post_resp.text}", flush=True)
+    return None, (post_resp.status_code, post_resp.text)
 
 SCREENING_RESULTS_DIR = os.path.join(PROJECT_ROOT, "uploads", "screening_results")
 os.makedirs(SCREENING_RESULTS_DIR, exist_ok=True)
@@ -900,9 +966,9 @@ def analyze_endpoint():
                     "diabetes_duration": 0,
                     "known_dr": False,
                 }
-                p_resp = requests.post(f"{SUPABASE_URL}/rest/v1/patients", headers={**headers, "Prefer": "return=representation"}, json=p_payload, timeout=4)
-                if p_resp.status_code in [200, 201] and p_resp.json():
-                    patient_row = p_resp.json()[0]
+                patient_row, pat_err = supabase_insert_patient(headers, p_payload, request)
+                if pat_err:
+                    response["supabaseError"] = f"Patient sync failed ({pat_err[0]}): {pat_err[1]}"
 
             patient_db_id = patient_row.get("id") if patient_row else None
             if patient_db_id:
@@ -982,8 +1048,8 @@ def analyze_endpoint():
                             requests.post(
                                 f"{SUPABASE_URL}/storage/v1/object/medical-screenings/{storage_path}",
                                 headers={
-                                    "apikey": SUPABASE_SERVICE_ROLE_KEY,
-                                    "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+                                    "apikey": headers["apikey"],
+                                    "Authorization": headers["Authorization"],
                                     "Content-Type": "image/png",
                                     "x-upsert": "true"
                                 },
@@ -1125,9 +1191,7 @@ def cataract_analyze_endpoint():
                         "diabetes_duration": 0,
                         "known_dr": False,
                     }
-                    p_resp = requests.post(f"{SUPABASE_URL}/rest/v1/patients", headers={**headers, "Prefer": "return=representation"}, json=p_payload, timeout=4)
-                    if p_resp.status_code in [200, 201] and p_resp.json():
-                        patient_row = p_resp.json()[0]
+                    patient_row, _ = supabase_insert_patient(headers, p_payload, request)
 
                 patient_db_id = patient_row.get("id") if patient_row else None
                 if patient_db_id:
@@ -1208,8 +1272,8 @@ def cataract_analyze_endpoint():
                                         up_resp = requests.post(
                                             f"{SUPABASE_URL}/storage/v1/object/medical-screenings/{storage_path}",
                                             headers={
-                                                "apikey": SUPABASE_SERVICE_ROLE_KEY,
-                                                "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+                                                "apikey": headers["apikey"],
+                                                "Authorization": headers["Authorization"],
                                                 "Content-Type": "image/png",
                                                 "x-upsert": "true"
                                             },
@@ -1450,9 +1514,7 @@ def glaucoma_analyze_endpoint():
                         "diabetes_duration": 0,
                         "known_dr": False,
                     }
-                    p_resp = requests.post(f"{SUPABASE_URL}/rest/v1/patients", headers={**headers, "Prefer": "return=representation"}, json=p_payload, timeout=4)
-                    if p_resp.status_code in [200, 201] and p_resp.json():
-                        patient_row = p_resp.json()[0]
+                    patient_row, _ = supabase_insert_patient(headers, p_payload, request)
 
                 patient_db_id = patient_row.get("id") if patient_row else None
                 if patient_db_id:
@@ -1537,8 +1599,8 @@ def glaucoma_analyze_endpoint():
                                             up_resp = requests.post(
                                                 f"{SUPABASE_URL}/storage/v1/object/medical-screenings/{storage_path}",
                                                 headers={
-                                                    "apikey": SUPABASE_SERVICE_ROLE_KEY,
-                                                    "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+                                                    "apikey": req_headers["apikey"],
+                                                    "Authorization": req_headers["Authorization"],
                                                     "Content-Type": "image/png",
                                                     "x-upsert": "true"
                                                 },
@@ -1737,8 +1799,8 @@ def get_screening_artifact_endpoint(screening_id, artifact_name):
                         down_resp = requests.get(
                             f"{SUPABASE_URL}/storage/v1/object/{bucket_id}/{storage_path}",
                             headers={
-                                "apikey": SUPABASE_SERVICE_ROLE_KEY or SUPABASE_ANON_KEY,
-                                "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY or SUPABASE_ANON_KEY}"
+                                "apikey": headers["apikey"],
+                                "Authorization": headers["Authorization"]
                             },
                             timeout=8
                         )
@@ -1804,8 +1866,8 @@ def upload_report_pdf_endpoint(screening_id):
                 storage_resp = requests.post(
                     f"{SUPABASE_URL}/storage/v1/object/medical-screenings/{storage_path}",
                     headers={
-                        "apikey": SUPABASE_SERVICE_ROLE_KEY,
-                        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+                        "apikey": headers["apikey"],
+                        "Authorization": headers["Authorization"],
                         "Content-Type": "application/pdf",
                         "x-upsert": "true"
                     },
@@ -1855,30 +1917,8 @@ def trinay_ask_endpoint():
 
 # ============================================================
 # AUTHENTICATION, PATIENTS & ADMIN ENDPOINTS
+# (Supabase config & get_supabase_headers defined at top of file)
 # ============================================================
-
-import requests
-SUPABASE_URL = (os.getenv("SUPABASE_URL") or os.getenv("VITE_SUPABASE_URL") or "").strip().rstrip("/")
-SUPABASE_SERVICE_ROLE_KEY = (
-    os.getenv("SUPABASE_SERVICE_ROLE_KEY") or
-    os.getenv("SERVICE_ROLE_KEY") or
-    os.getenv("SUPABASE_SERVICE_KEY") or
-    ""
-).strip()
-SUPABASE_ANON_KEY = (
-    os.getenv("VITE_SUPABASE_ANON_KEY") or
-    os.getenv("SUPABASE_ANON_KEY") or
-    ""
-).strip()
-
-def get_supabase_headers():
-    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-        return None
-    return {
-        "apikey": SUPABASE_SERVICE_ROLE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
-        "Content-Type": "application/json",
-    }
 
 
 # ============================================================
@@ -2006,6 +2046,16 @@ def delete_patient_endpoint(patient_id):
                     requests.delete(f"{SUPABASE_URL}/rest/v1/patients?id=eq.{patient_id}", headers=headers, timeout=3)
         except Exception as e:
             print(f"[Delete Patient Warning] {e}")
+    try:
+        cached = load_screenings_cache()
+        filtered = [
+            c for c in cached
+            if str(c.get("patientId")) != str(patient_id) and str(c.get("patientDbId")) != str(patient_id)
+        ]
+        if len(filtered) != len(cached):
+            save_screenings_cache(filtered)
+    except Exception as ce:
+        print(f"[Delete Patient Cache Warning] {ce}")
     return jsonify({"success": True, "message": "Patient and associated records deleted successfully."})
 
 
@@ -2065,22 +2115,18 @@ def create_patient_endpoint():
                 return jsonify({"success": True, "patient": existing, "data": existing})
 
             # 2. Insert into public.patients
-            post_resp = requests.post(
-                f"{SUPABASE_URL}/rest/v1/patients",
-                headers={**headers, "Prefer": "return=representation"},
-                json=payload,
-                timeout=5
-            )
-            if post_resp.status_code in [200, 201] and post_resp.json():
-                inserted = post_resp.json()[0]
-                print(f"[Supabase] Successfully inserted patient {patient_id} (ID: {inserted.get('id')})")
+            inserted, err_info = supabase_insert_patient(headers, payload, request)
+            if inserted:
+                print(f"[Supabase] Successfully inserted patient {patient_id} (ID: {inserted.get('id')})", flush=True)
                 return jsonify({"success": True, "patient": inserted, "data": inserted})
             else:
-                print(f"[Supabase] Insert patient error {post_resp.status_code}: {post_resp.text}")
+                code, err_text = err_info or (502, "Unknown error")
+                return jsonify({"success": False, "error": f"Database insert failed ({code}): {err_text}"}), 502
         except Exception as e:
             print(f"[Create Patient Warning] {e}")
+            return jsonify({"success": False, "error": f"Database request failed: {e}"}), 502
 
-    return jsonify({"success": True, "patient": payload, "data": payload})
+    return jsonify({"success": False, "error": "Supabase is not configured or session token is missing."}), 503
 
 
 
@@ -2527,8 +2573,7 @@ def get_screenings_endpoint():
                         }
                     }
                     formatted.append(rec)
-                if formatted:
-                    save_screenings_cache(formatted)
+                save_screenings_cache(formatted)
                 return jsonify({"success": True, "screenings": formatted, "data": formatted})
         except Exception as e:
             print(f"[Get Screenings Warning] {e}")

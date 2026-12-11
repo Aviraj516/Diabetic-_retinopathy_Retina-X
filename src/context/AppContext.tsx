@@ -585,6 +585,7 @@ const INITIAL_GLAUCOMA: GlaucomaScreeningRecord[] = [];
   // API failure must never be silently converted into "0 reports".
   const [reportsLoading, setReportsLoading] = useState<boolean>(true);
   const [reportsError, setReportsError] = useState<string | null>(null);
+  const sessionLocalIdsRef = React.useRef<Set<string>>(new Set());
 
   // Connectivity
   const [isOffline, setIsOffline] = useState<boolean>(false);
@@ -935,117 +936,51 @@ const INITIAL_GLAUCOMA: GlaucomaScreeningRecord[] = [];
         }
       });
 
-      // Unified merge: sync all disease screenings from database WITHOUT blowing away
-      // freshly completed local screenings that may not yet be persisted in Supabase.
-      setScreenings((prev) => {
-        let localRecords = Array.isArray(prev) && prev.length > 0 ? prev : [];
-        if (localRecords.length === 0) {
-          try {
-            const raw = localStorage.getItem('retina_x_v3_screenings');
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              if (Array.isArray(parsed)) localRecords = parsed;
-            }
-          } catch {}
-        }
-        if (drList.length === 0 && localRecords.length > 0) {
-          return localRecords;
-        }
-        const dbIds = new Set(drList.map((s) => s.id));
-        const localOnly = localRecords.filter((s) => s && s.id && !dbIds.has(s.id));
-        const merged = [...drList, ...localOnly];
-        if (merged.length > 0) {
-          try { localStorage.setItem('retina_x_v3_screenings', JSON.stringify(merged)); } catch {}
-        }
+      // Sync screening lists directly with authoritative database state
+      // while keeping in-memory records created during this browser session
+      // so newly completed reports are never wiped before DB persistence completes.
+      const mergeSessionLocal = <T extends { id: string }>(
+        prev: T[],
+        dbItems: T[],
+        storageKey: string,
+        sanitize?: (items: T[]) => unknown
+      ): T[] => {
+        const dbIds = new Set(dbItems.map((item) => item.id));
+        const pendingLocal = prev.filter(
+          (item) => item && item.id && !dbIds.has(item.id) && sessionLocalIdsRef.current.has(item.id)
+        );
+        const merged = [...dbItems, ...pendingLocal];
+        try {
+          const toStore = sanitize ? sanitize(merged) : merged;
+          localStorage.setItem(storageKey, JSON.stringify(toStore));
+        } catch {}
         return merged;
-      });
+      };
 
-      setCataractScreenings((prev) => {
-        let localRecords = Array.isArray(prev) && prev.length > 0 ? prev : [];
-        if (localRecords.length === 0) {
-          try {
-            const raw = localStorage.getItem('retina_x_v3_cataract');
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              if (Array.isArray(parsed)) localRecords = parsed;
-            }
-          } catch {}
-        }
-        if (cataractList.length === 0 && localRecords.length > 0) {
-          return localRecords;
-        }
-        const dbIds = new Set(cataractList.map((s) => s.id));
-        const localOnly = localRecords.filter((s) => s && s.id && !dbIds.has(s.id));
-        const merged = [...cataractList, ...localOnly];
-        if (merged.length > 0) {
-          try { localStorage.setItem('retina_x_v3_cataract', JSON.stringify(merged)); } catch {}
-        }
-        return merged;
-      });
-
-      setGlaucomaScreenings((prev) => {
-        let localRecords = Array.isArray(prev) && prev.length > 0 ? prev : [];
-        if (localRecords.length === 0) {
-          try {
-            const raw = localStorage.getItem('retina_x_v3_glaucoma');
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              if (Array.isArray(parsed)) localRecords = parsed;
-            }
-          } catch {}
-        }
-        if (glaucomaList.length === 0 && localRecords.length > 0) {
-          return localRecords;
-        }
-        const dbIds = new Set(glaucomaList.map((s) => s.id));
-        const localOnly = localRecords.filter((s) => s && s.id && !dbIds.has(s.id));
-        const merged = [...glaucomaList, ...localOnly];
-        if (merged.length > 0) {
-          try {
-            const sanitized = merged.map((r) => ({
-              ...r,
-              imageOriginal: r.imageOriginal && r.imageOriginal.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/original` : r.imageOriginal,
-              imageOpticNerve: r.imageOpticNerve && r.imageOpticNerve.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/optic_nerve` : r.imageOpticNerve,
-              imageRetinalAnatomy: r.imageRetinalAnatomy && r.imageRetinalAnatomy.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/vessels` : r.imageRetinalAnatomy,
-              imageGradCam: r.imageGradCam && r.imageGradCam.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/gradcam` : r.imageGradCam,
-              imageWorkflow: r.imageWorkflow && r.imageWorkflow.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/combined` : r.imageWorkflow,
-              bokehInteractiveHtml: undefined,
-            }));
-            localStorage.setItem('retina_x_v3_glaucoma', JSON.stringify(sanitized));
-          } catch {}
-        }
-        return merged;
-      });
+      setScreenings((prev) => mergeSessionLocal(prev, drList, 'retina_x_v3_screenings'));
+      setCataractScreenings((prev) => mergeSessionLocal(prev, cataractList, 'retina_x_v3_cataract'));
+      setGlaucomaScreenings((prev) =>
+        mergeSessionLocal(prev, glaucomaList, 'retina_x_v3_glaucoma', (items) =>
+          items.map((r) => ({
+            ...r,
+            imageOriginal: r.imageOriginal && r.imageOriginal.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/original` : r.imageOriginal,
+            imageOpticNerve: r.imageOpticNerve && r.imageOpticNerve.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/optic_nerve` : r.imageOpticNerve,
+            imageRetinalAnatomy: r.imageRetinalAnatomy && r.imageRetinalAnatomy.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/vessels` : r.imageRetinalAnatomy,
+            imageGradCam: r.imageGradCam && r.imageGradCam.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/gradcam` : r.imageGradCam,
+            imageWorkflow: r.imageWorkflow && r.imageWorkflow.startsWith('data:') ? `/api/screenings/${r.id}/artifacts/combined` : r.imageWorkflow,
+            bokehInteractiveHtml: undefined,
+          }))
+        )
+      );
 
       // Materialize authoritative DR reports (1 per DR session) directly from database
-      const dbDrReports = drList.map(mapDrSessionToReport);
-      setReports((prev) => {
-        let localRecords = Array.isArray(prev) && prev.length > 0 ? prev : [];
-        if (localRecords.length === 0) {
-          try {
-            const raw = localStorage.getItem('retina_x_v3_reports');
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              if (Array.isArray(parsed)) localRecords = parsed;
-            }
-          } catch {}
-        }
-        if (dbDrReports.length === 0 && localRecords.length > 0) {
-          return localRecords;
-        }
-        const dbIds = new Set(dbDrReports.map((r) => r.id));
-        const localOnly = localRecords.filter((r) => r && r.id && !dbIds.has(r.id) && (!r.screeningId || !dbIds.has(r.screeningId)));
-        const merged = [...dbDrReports, ...localOnly].map((r: any) => ({
-          ...r,
-          recommendation: typeof r.recommendation === 'object' && r.recommendation !== null
-            ? (r.recommendation.recommendation || r.recommendation.clinicalRecommendation || '')
-            : (r.recommendation || ''),
-        }));
-        if (merged.length > 0) {
-          try { localStorage.setItem('retina_x_v3_reports', JSON.stringify(merged)); } catch {}
-        }
-        return merged;
-      });
+      const dbDrReports = drList.map(mapDrSessionToReport).map((r: any) => ({
+        ...r,
+        recommendation: typeof r.recommendation === 'object' && r.recommendation !== null
+          ? (r.recommendation.recommendation || r.recommendation.clinicalRecommendation || '')
+          : (r.recommendation || ''),
+      }));
+      setReports((prev) => mergeSessionLocal(prev, dbDrReports, 'retina_x_v3_reports'));
       setReportsError(null);
     } catch (err: any) {
       console.warn('[AppContext] Failed to synchronize database state from Supabase:', err);
@@ -1492,6 +1427,7 @@ const INITIAL_GLAUCOMA: GlaucomaScreeningRecord[] = [];
       quantitativeAnalysis: recordData.quantitativeAnalysis,
     };
 
+    sessionLocalIdsRef.current.add(screeningId);
     setCataractScreenings((prev) => {
       const updated = [newRecord, ...prev.filter((s) => s.id !== screeningId)];
       try { localStorage.setItem('retina_x_v3_cataract', JSON.stringify(updated)); } catch {}
@@ -1595,6 +1531,7 @@ const INITIAL_GLAUCOMA: GlaucomaScreeningRecord[] = [];
       imageWorkflow: recordData.imageWorkflow || `/api/screenings/${screeningId}/artifacts/combined`,
     };
 
+    sessionLocalIdsRef.current.add(screeningId);
     setGlaucomaScreenings((prev) => {
       const updated = [newRecord, ...prev.filter((s) => s.id !== screeningId)];
       try {
@@ -1795,13 +1732,18 @@ const INITIAL_GLAUCOMA: GlaucomaScreeningRecord[] = [];
     // 1. Permanently delete from Supabase backend (along with all child screenings, findings, evidence, referrals, reviews, reports)
     const result = await deletePatientRecord(id);
 
-    // 2. Cascade delete from local application state to leave zero orphan records
-    setPatients((prev) => prev.filter((p) => p.id !== id));
-    setScreenings((prev) => prev.filter((s) => s.patientId !== id));
-    setCataractScreenings((prev) => prev.filter((s) => s.patientId !== id));
-    setGlaucomaScreenings((prev) => prev.filter((s) => s.patientId !== id));
-    setReferrals((prev) => prev.filter((r) => r.patientId !== id));
-    setReports((prev) => prev.filter((rep) => rep.patientId !== id));
+    // 2. Cascade delete from local application state & localStorage to leave zero orphan records
+    const filterAndSync = <T extends { patientId?: string; id?: string }>(key: string, items: T[], matchId: (item: T) => boolean): T[] => {
+      const next = items.filter((item) => !matchId(item));
+      try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
+      return next;
+    };
+    setPatients((prev) => filterAndSync(`${STORAGE_KEY_PREFIX}patients`, prev, (p) => p.id === id));
+    setScreenings((prev) => filterAndSync(`${STORAGE_KEY_PREFIX}screenings`, prev, (s) => s.patientId === id));
+    setCataractScreenings((prev) => filterAndSync(`${STORAGE_KEY_PREFIX}cataract`, prev, (s) => s.patientId === id));
+    setGlaucomaScreenings((prev) => filterAndSync(`${STORAGE_KEY_PREFIX}glaucoma`, prev, (s) => s.patientId === id));
+    setReferrals((prev) => filterAndSync(`${STORAGE_KEY_PREFIX}referrals`, prev, (r) => r.patientId === id));
+    setReports((prev) => filterAndSync(`${STORAGE_KEY_PREFIX}reports`, prev, (rep) => rep.patientId === id));
 
     if (activePatientId === id) {
       setActivePatientId(null);
@@ -1880,6 +1822,8 @@ const INITIAL_GLAUCOMA: GlaucomaScreeningRecord[] = [];
       plainLanguageExplanation: mlVisualizations?.plainLanguageExplanation,
     };
 
+    sessionLocalIdsRef.current.add(screeningId);
+    sessionLocalIdsRef.current.add(reportId);
     setScreenings((prev) => {
       const updated = [newRecord, ...prev.filter((s) => s.id !== screeningId)];
       try { localStorage.setItem('retina_x_v3_screenings', JSON.stringify(updated)); } catch {}
