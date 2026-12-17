@@ -26,7 +26,6 @@ import {
 import { useApp } from '../context/AppContext';
 import { ScreeningRecord } from '../types';
 import { EyeScreeningModules } from './EyeScreeningModules';
-import { ClinicalDiseaseReference } from './DiseaseReferenceCards';
 
 interface DashboardSpecialistProps {
   onOpenCaseReview?: (screening: ScreeningRecord) => void;
@@ -594,9 +593,6 @@ export const DashboardSpecialist: React.FC<DashboardSpecialistProps> = ({
           </div>
         </div>
       </div>
-
-      {/* Disease Reference Details */}
-      <ClinicalDiseaseReference />
     </div>
   );
 };

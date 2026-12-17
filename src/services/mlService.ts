@@ -227,52 +227,6 @@ export function b64ToPngUrl(b64: string): string {
   return `data:image/png;base64,${b64}`;
 }
 
-export interface TrinayAskResponse {
-  answer: string;
-  sources?: string[];
-  modelUsed?: string;
-  audio_b64?: string | null;
-  audio_format?: string | null;
-}
-
-/**
- * Send a question to TRINAY RAG backend along with the current image case context.
- */
-export async function askTrinay(
-  question: string,
-  currentCase?: Record<string, any> | null,
-  language: string = 'English',
-  speak: boolean = false
-): Promise<TrinayAskResponse> {
-  const response = await fetchWithTimeout(`${ML_API_BASE}/trinay/ask`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      question,
-      current_case: currentCase,
-      language,
-      speak,
-    }),
-  }, 60000);
-
-  if (!response.ok) {
-    let errMsg = `HTTP ${response.status}`;
-    try {
-      const errBody = await response.json();
-      errMsg = errBody.error || errMsg;
-    } catch { /* ignore */ }
-    throw new Error(`TRINAY RAG error: ${errMsg}`);
-  }
-
-  const contentType = response.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    const rawText = await response.text();
-    throw new Error(`Server response error (${response.status}): Expected JSON but received HTML/text. Ensure backend server is running.`);
-  }
-
-  return response.json();
-}
-
 // ----------------------------------------------------------------
 // Cataract 5-Stage ML Pipeline API
 // ----------------------------------------------------------------

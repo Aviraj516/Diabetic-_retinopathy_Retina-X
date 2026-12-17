@@ -149,7 +149,6 @@ export const NewScreeningFlow: React.FC = () => {
     setWizardQualityPassed,
     setWizardActiveResult,
     resetWizard,
-    setActiveCase,
     t,
   } = useApp();
 
@@ -277,14 +276,13 @@ export const NewScreeningFlow: React.FC = () => {
         // which sent View Report to the generic list and left date blank).
         setWizardActiveResult(screeningRecord);
         setWizardQualityPassed(true);
-        setActiveCase(result);
       }
     } catch (err: any) {
       setMlError(err.message || 'ML server error. Make sure ml_server.py is running.');
     } finally {
       setMlLoading(false);
     }
-  }, [screeningWizard.imageFile, selectedPatient, selectedEye, setActiveCase, setWizardActiveResult, setWizardQualityPassed, createScreening]);
+  }, [screeningWizard.imageFile, selectedPatient, selectedEye, setWizardActiveResult, setWizardQualityPassed, createScreening]);
 
 
 

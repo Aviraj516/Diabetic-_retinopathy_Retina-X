@@ -1921,7 +1921,6 @@ screeningRouter.post("/:id/report-pdf", async (req, res) => {
 });
 
 // server/api/mlService.ts
-var import_genai = require("@google/genai");
 var mlRouter = (0, import_express5.Router)();
 var ML_SERVER_URL = (process.env.ML_SERVER_URL || "http://127.0.0.1:5001").replace(/\/$/, "");
 function proxyRaw(pythonPath, body, contentType, callback, timeoutMs = 18e4) {
@@ -2291,46 +2290,6 @@ mlRouter.post("/glaucoma/quality", async (req, res) => {
         res.status(status).send(data);
       }
     }, 2e4);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-mlRouter.post("/trinay/ask", async (req, res) => {
-  try {
-    const body = await bufferBody(req);
-    let parsedBody;
-    try {
-      parsedBody = JSON.parse(body.toString());
-    } catch (e) {
-      res.status(400).json({ error: "Invalid JSON body" });
-      return;
-    }
-    const { question, current_case, language, speak } = parsedBody;
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(500).json({ error: "GEMINI_API_KEY is missing in environment variables" });
-      return;
-    }
-    const ai = new import_genai.GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-    const prompt = `You are TRINAY, an advanced AI ophthalmology assistant. 
-    A user is asking a question: "${question}"
-    The language you must reply in is: ${language || "English"}
-    
-    Here is the context of their current medical case (if any):
-    ${current_case ? JSON.stringify(current_case, null, 2) : "No specific case context provided."}
-    
-    Please provide a helpful, medically sound (but clear for patients if applicable), and accurate response. 
-    Always reply in the requested language. Do NOT use markdown code blocks for the final response if possible, just natural text with formatting.`;
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt
-    });
-    res.json({
-      answer: response.text,
-      sources: ["TRINAY Native AI Agent"],
-      modelUsed: "gemini-2.5-flash",
-      audio_b64: null,
-      audio_format: null
-    });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }

@@ -38,9 +38,31 @@ export const CataractReportPage: React.FC = () => {
   const [loadingScreening, setLoadingScreening] = useState(false);
   const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
 
-  const screening = (activeCataractScreeningId
+  const matchedInList = activeCataractScreeningId
     ? cataractScreenings.find((s) => s.id === activeCataractScreeningId)
-    : undefined) || (fetchedScreening?.id === activeCataractScreeningId ? fetchedScreening : null) || fetchedScreening;
+    : undefined;
+  const matchedFetched =
+    fetchedScreening && (!activeCataractScreeningId || fetchedScreening.id === activeCataractScreeningId)
+      ? fetchedScreening
+      : null;
+  const screening = matchedFetched
+    ? ({ ...(matchedInList || {}), ...matchedFetched } as CataractScreeningRecord)
+    : matchedInList || fetchedScreening;
+
+  const resolveCatProbability = (rec: any): number | undefined => {
+    if (!rec) return undefined;
+    const candidates = [
+      rec.cataractProbability,
+      rec.model_output?.cataract?.cataractProbability,
+      rec.result?.cataract?.cataractProbability,
+      rec.probability,
+    ];
+    for (const val of candidates) {
+      if (typeof val === 'number' && !isNaN(val)) return val;
+    }
+    return undefined;
+  };
+  const resolvedCatProb = resolveCatProbability(screening);
 
   const realPatients = patients.filter(
     (p) =>
@@ -81,7 +103,8 @@ export const CataractReportPage: React.FC = () => {
   useEffect(() => {
     if (!activeCataractScreeningId) return;
     const exists = cataractScreenings.find((s) => s.id === activeCataractScreeningId);
-    if (!exists && (!fetchedScreening || fetchedScreening.id !== activeCataractScreeningId)) {
+    const hasProb = resolveCatProbability(exists) !== undefined;
+    if ((!exists || !hasProb) && (!fetchedScreening || fetchedScreening.id !== activeCataractScreeningId)) {
       setLoadingScreening(true);
       fetch(`/api/screenings/${encodeURIComponent(activeCataractScreeningId)}`)
         .then((res) => res.json())
@@ -104,14 +127,14 @@ export const CataractReportPage: React.FC = () => {
     );
   }
 
-  if (!screening || !screening.id || !screening.patientId || screening.cataractProbability === undefined) {
+  if (!screening || !screening.id || !screening.patientId || resolvedCatProb === undefined) {
     if (!screening) {
       console.warn('[CataractReportPage] Current screening session ID not found in records:', activeCataractScreeningId);
     } else {
       console.warn('[CataractReportPage] Current screening record missing required fields:', {
         id: screening.id,
         patientId: screening.patientId,
-        cataractProbability: screening.cataractProbability,
+        cataractProbability: resolvedCatProb,
         cataractPrediction: screening.cataractPrediction,
       });
     }
@@ -145,12 +168,11 @@ export const CataractReportPage: React.FC = () => {
   }
 
   const isCataract = screening.cataractPrediction === 'CATARACT' || String(screening.cataractPrediction).toUpperCase().includes('CATARACT');
-  const catProb = typeof screening.cataractProbability === 'number' && !isNaN(screening.cataractProbability)
-    ? screening.cataractProbability
-    : 0;
-  const normProb = typeof screening.normalProbability === 'number' && !isNaN(screening.normalProbability)
+  const catProb = resolvedCatProb;
+  const rawNorm = typeof screening.normalProbability === 'number' && !isNaN(screening.normalProbability)
     ? screening.normalProbability
-    : (1 - catProb);
+    : ((screening as any).model_output?.cataract?.normalProbability ?? (screening as any).result?.cataract?.normalProbability);
+  const normProb = typeof rawNorm === 'number' && !isNaN(rawNorm) ? rawNorm : (1 - catProb);
   const displayProb = isCataract ? catProb : normProb;
   const confidenceVal = Math.round(Math.max(catProb, normProb) * 1000) / 10;
   const evidenceLevel = getEvidenceIntensityLevel(screening.quantitativeAnalysis);
@@ -190,6 +212,8 @@ export const CataractReportPage: React.FC = () => {
       } as any);
       const resolvedScreeningRecord = {
         ...screening,
+        cataractProbability: catProb,
+        normalProbability: normProb,
         patientName: displayPatientName,
         patientId: displayPatientId,
       };

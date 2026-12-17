@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { X, UserPlus, ArrowRight, Eye, Activity, AlertTriangle, AlertCircle } from 'lucide-react';
+import { X, UserPlus, ArrowRight, AlertTriangle, AlertCircle } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { Patient } from '../types';
 
@@ -93,19 +93,6 @@ export const AddPatientModal: React.FC<AddPatientModalProps> = ({
   const [gender, setGender] = useState<'Male' | 'Female' | 'Other'>('Female');
   const [dateOfBirth, setDateOfBirth] = useState('');
 
-  // Discipline-specific clinical baseline state
-  // Cataract
-  const [bcva, setBcva] = useState('');
-  const [cataractSymptoms, setCataractSymptoms] = useState('');
-
-  // Diabetic Retinopathy
-  const [diabetesDuration, setDiabetesDuration] = useState('');
-  const [drSymptoms, setDrSymptoms] = useState('');
-
-  // Glaucoma
-  const [iopHistory, setIopHistory] = useState('');
-  const [glaucomaHistory, setGlaucomaHistory] = useState('');
-
   // Interaction tracking state for professional validation
   const [touched, setTouched] = useState<{
     fullName?: boolean;
@@ -128,12 +115,6 @@ export const AddPatientModal: React.FC<AddPatientModalProps> = ({
       setAge('');
       setGender('Female');
       setDateOfBirth('');
-      setBcva('');
-      setCataractSymptoms('');
-      setDiabetesDuration('');
-      setDrSymptoms('');
-      setIopHistory('');
-      setGlaucomaHistory('');
       setTouched({});
       setAttemptedSubmit(false);
     }
@@ -319,14 +300,6 @@ export const AddPatientModal: React.FC<AddPatientModalProps> = ({
 
     const chosenId = patientIdInput.trim() || nextIncrementalId;
 
-    // Build baseline clinical history notes based on chosen discipline
-    const baselineNotes =
-      targetDiscipline === 'cataract'
-        ? [bcva.trim() && `BCVA: ${bcva.trim()}`, cataractSymptoms.trim() && `Symptoms: ${cataractSymptoms.trim()}`].filter(Boolean).join(' | ')
-        : targetDiscipline === 'dr'
-        ? [diabetesDuration.trim() && `Diabetes: ${diabetesDuration.trim()}`, drSymptoms.trim() && `Symptoms: ${drSymptoms.trim()}`].filter(Boolean).join(' | ')
-        : [iopHistory.trim() && `IOP/CDR: ${iopHistory.trim()}`, glaucomaHistory.trim() && `History: ${glaucomaHistory.trim()}`].filter(Boolean).join(' | ');
-
     const newPatient = addPatient({
       id: chosenId,
       fullName: fullName.trim(),
@@ -335,10 +308,8 @@ export const AddPatientModal: React.FC<AddPatientModalProps> = ({
       phoneNumber: phoneNumber.trim(),
       dob: dateOfBirth || undefined,
       primaryDiscipline: targetDiscipline,
-      diabetesDurationYears: targetDiscipline === 'dr' ? (parseInt(diabetesDuration, 10) || 0) : 0,
+      diabetesDurationYears: 0,
       knownDR: targetDiscipline === 'dr' ? 'Yes' : 'No',
-      otherDiseases: baselineNotes || undefined,
-      medicalDetails: baselineNotes || undefined,
     });
 
     if (onPatientSaved) {
@@ -658,118 +629,6 @@ export const AddPatientModal: React.FC<AddPatientModalProps> = ({
                 </p>
               )}
             </div>
-
-            {/* Disease-Specific Clinical Baseline Section */}
-            {discipline === 'cataract' && (
-              <div className="rounded-xl border border-sky-200/90 bg-sky-50/30 p-3 sm:p-3.5 space-y-2.5 animate-in fade-in duration-150">
-                <div className="flex items-center gap-1.5 text-[#0284C7] font-bold text-xs sm:text-sm">
-                  <Eye className="w-4 h-4 text-[#0284C7]" />
-                  <span>Cataract Clinical Baseline</span>
-                </div>
-                <div className="space-y-2">
-                  <div>
-                    <label htmlFor="cataract-bcva-input" className="block text-[11px] font-bold text-slate-700 mb-1">
-                      Best Corrected Visual Acuity (BCVA)
-                    </label>
-                    <input
-                      type="text"
-                      id="cataract-bcva-input"
-                      value={bcva}
-                      onChange={(e) => setBcva(e.target.value)}
-                      placeholder=""
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-hidden focus:border-[#0284C7] focus:ring-2 focus:ring-[#0284C7]/20 transition-all font-medium"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="cataract-symptoms-input" className="block text-[11px] font-bold text-slate-700 mb-1">
-                      Specific Symptoms / Onset Duration
-                    </label>
-                    <input
-                      type="text"
-                      id="cataract-symptoms-input"
-                      value={cataractSymptoms}
-                      onChange={(e) => setCataractSymptoms(e.target.value)}
-                      placeholder=""
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-hidden focus:border-[#0284C7] focus:ring-2 focus:ring-[#0284C7]/20 transition-all font-medium"
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {discipline === 'dr' && (
-              <div className="rounded-xl border border-sky-200/90 bg-sky-50/30 p-3 sm:p-3.5 space-y-2.5 animate-in fade-in duration-150">
-                <div className="flex items-center gap-1.5 text-[#0284C7] font-bold text-xs sm:text-sm">
-                  <Activity className="w-4 h-4 text-[#0284C7]" />
-                  <span>Diabetic Retinopathy Clinical Baseline</span>
-                </div>
-                <div className="space-y-2">
-                  <div>
-                    <label htmlFor="dr-duration-input" className="block text-[11px] font-bold text-slate-700 mb-1">
-                      Diabetes Duration (Years) & Glycemic Control
-                    </label>
-                    <input
-                      type="text"
-                      id="dr-duration-input"
-                      value={diabetesDuration}
-                      onChange={(e) => setDiabetesDuration(e.target.value)}
-                      placeholder=""
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-hidden focus:border-[#0284C7] focus:ring-2 focus:ring-[#0284C7]/20 transition-all font-medium"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="dr-symptoms-input" className="block text-[11px] font-bold text-slate-700 mb-1">
-                      Visual Symptoms & Known Retinal History
-                    </label>
-                    <input
-                      type="text"
-                      id="dr-symptoms-input"
-                      value={drSymptoms}
-                      onChange={(e) => setDrSymptoms(e.target.value)}
-                      placeholder=""
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-hidden focus:border-[#0284C7] focus:ring-2 focus:ring-[#0284C7]/20 transition-all font-medium"
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {discipline === 'glaucoma' && (
-              <div className="rounded-xl border border-sky-200/90 bg-sky-50/30 p-3 sm:p-3.5 space-y-2.5 animate-in fade-in duration-150">
-                <div className="flex items-center gap-1.5 text-[#0284C7] font-bold text-xs sm:text-sm">
-                  <Eye className="w-4 h-4 text-[#0284C7]" />
-                  <span>Glaucoma Clinical Baseline</span>
-                </div>
-                <div className="space-y-2">
-                  <div>
-                    <label htmlFor="glaucoma-iop-input" className="block text-[11px] font-bold text-slate-700 mb-1">
-                      Intraocular Pressure (IOP) / Cup-to-Disc History
-                    </label>
-                    <input
-                      type="text"
-                      id="glaucoma-iop-input"
-                      value={iopHistory}
-                      onChange={(e) => setIopHistory(e.target.value)}
-                      placeholder=""
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-hidden focus:border-[#0284C7] focus:ring-2 focus:ring-[#0284C7]/20 transition-all font-medium"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="glaucoma-history-input" className="block text-[11px] font-bold text-slate-700 mb-1">
-                      Family History & Peripheral Vision Status
-                    </label>
-                    <input
-                      type="text"
-                      id="glaucoma-history-input"
-                      value={glaucomaHistory}
-                      onChange={(e) => setGlaucomaHistory(e.target.value)}
-                      placeholder=""
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-hidden focus:border-[#0284C7] focus:ring-2 focus:ring-[#0284C7]/20 transition-all font-medium"
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
           </div>
 
           {/* Sticky Footer Form Actions */}

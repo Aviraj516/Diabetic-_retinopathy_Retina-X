@@ -9,7 +9,6 @@ import {
   UserPlus,
   Activity,
   FileText,
-  Clock,
   Send,
   CheckCircle2,
   Stethoscope,
@@ -25,7 +24,6 @@ import { useApp } from '../context/AppContext';
 import { useTranslation } from 'react-i18next';
 import { ScreeningRecord } from '../types';
 import { EyeScreeningModules } from './EyeScreeningModules';
-import { ClinicalDiseaseReference } from './DiseaseReferenceCards';
 
 export const DashboardNurse: React.FC = () => {
   const { t } = useTranslation();
@@ -120,11 +118,6 @@ export const DashboardNurse: React.FC = () => {
       : `Dr. ${currentUser.name.charAt(0).toUpperCase() + currentUser.name.slice(1)}`
     : 'Dr. Aviraj Murkute';
 
-  const awaitingReviewCount = allNurseScreenings.filter((s) => {
-    const st = (s.statusDisplay || (s as any).status || (s as any).overallStatus || '').toLowerCase();
-    return st === 'review' || st === 'referred' || st === 'pending';
-  }).length;
-
   const drCount = screenings.filter((s) => !s.condition || s.condition === 'dr' || s.drSeverity).length;
   const cataractCount = cataractScreenings?.length || 0;
   const glaucomaCount = glaucomaScreenings?.length || 0;
@@ -215,8 +208,8 @@ export const DashboardNurse: React.FC = () => {
         </div>
       </div>
 
-      {/* 4 Primary Summary Stat Cards: Total Patients, Total Screenings, Pending Reviews, Completed Reports */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* 3 Primary Summary Stat Cards: Total Patients, Total Screenings, Completed Reports */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {/* Card 1: TOTAL PATIENTS */}
         <div
           role="button"
@@ -268,32 +261,7 @@ export const DashboardNurse: React.FC = () => {
           </div>
         </div>
 
-        {/* Card 3: PENDING REVIEWS */}
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => setActivePage('screening-history')}
-          className="v16-stat-card cursor-pointer group"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-400 group-hover:text-amber-600 uppercase tracking-wider transition-colors">
-              PENDING REVIEWS
-            </span>
-            <div className="flex items-center justify-center w-9 h-9 rounded-xl bg-amber-50 text-amber-600 group-hover:bg-amber-100 transition-colors">
-              <Clock className="w-4.5 h-4.5" />
-            </div>
-          </div>
-          <div className="mt-3">
-            <div className="text-3xl font-black text-[#0F172A] tracking-tight leading-none">
-              {awaitingReviewCount}
-            </div>
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-600 mt-1.5">
-              <span>Awaiting Doctor Sign-off</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Card 4: COMPLETED REPORTS */}
+        {/* Card 3: COMPLETED REPORTS */}
         <div
           role="button"
           tabIndex={0}
@@ -654,9 +622,6 @@ export const DashboardNurse: React.FC = () => {
           </div>
         </div>
       </div>
-
-      {/* Disease Reference Details */}
-      <ClinicalDiseaseReference />
     </div>
   );
 };

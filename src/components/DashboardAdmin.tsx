@@ -22,7 +22,6 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { EyeScreeningModules } from './EyeScreeningModules';
-import { ClinicalDiseaseReference } from './DiseaseReferenceCards';
 
 export const DashboardAdmin: React.FC = () => {
   const {
@@ -511,9 +510,6 @@ export const DashboardAdmin: React.FC = () => {
           </div>
         </div>
       </div>
-
-      {/* Disease Reference Details */}
-      <ClinicalDiseaseReference />
     </div>
   );
 };

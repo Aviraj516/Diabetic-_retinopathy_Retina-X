@@ -42,6 +42,11 @@ function formatSupabaseSessionRecord(s: any) {
   const screeningType = s.screening_type || 'cataract';
   const verdict = res.verdict || 'NORMAL';
   const severity = res.severity || (verdict === 'CATARACT' ? 'Suspected Cataract' : 'Normal');
+  const catModel = modelOut.cataract && typeof modelOut.cataract === 'object' ? modelOut.cataract : {};
+  const rawCatProb = catModel.cataractProbability ?? (probVal != null ? Number(probVal) : undefined);
+  const catProb = typeof rawCatProb === 'number' && !isNaN(rawCatProb) ? rawCatProb : undefined;
+  const rawNormProb = catModel.normalProbability ?? (catProb !== undefined ? 1 - catProb : undefined);
+  const normProb = typeof rawNormProb === 'number' && !isNaN(rawNormProb) ? rawNormProb : undefined;
 
     const rawRec = res.recommendations || s.recommendation || res.recommendation || '';
     const safeRec = typeof rawRec === 'object' && rawRec !== null
@@ -68,6 +73,8 @@ function formatSupabaseSessionRecord(s: any) {
       drSeverity: severity,
       drSeverityLevel: severity,
       cataractPrediction: verdict,
+      cataractProbability: catProb,
+      normalProbability: normProb,
       glaucomaPrediction: verdict,
       verdict: verdict,
       diagnosis: severity,

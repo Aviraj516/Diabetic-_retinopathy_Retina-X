@@ -783,8 +783,6 @@ def run_xai(image_bgr: np.ndarray) -> dict:
 @app.route("/api/ml/health", methods=["GET"])
 @app.route("/ml/health", methods=["GET"])
 def health_endpoint():
-    from backend.trinay_adapter import check_trinay_status
-    trinay_status = check_trinay_status()
     cataract_models_dir = os.path.join(MODEL_DIR, "cataract_models")
     return jsonify({
         "status": "ok",
@@ -811,7 +809,6 @@ def health_endpoint():
             "vessel_unet": os.path.exists(os.path.join(PROJECT_ROOT, "glaucoma_model", "best_vessel_unet.pth")),
             "glaucoma_classifier": os.path.exists(os.path.join(PROJECT_ROOT, "glaucoma_model", "best_glaucoma_model.pkl")),
         },
-        "trinay": trinay_status,
     })
 
 
@@ -940,17 +937,23 @@ def analyze_endpoint():
     response["artifacts"] = artifact_urls
 
     # Persist to Supabase database & storage for real synchronization
+    patient_code = request.headers.get("x-patient-id") or request.form.get("patientId") or ""
+    patient_name = request.headers.get("x-patient-name") or request.form.get("patientName") or ""
+    try:
+        patient_age = int(request.headers.get("x-patient-age") or request.form.get("patientAge") or 55)
+    except (ValueError, TypeError):
+        patient_age = 55
+    patient_gender = request.headers.get("x-patient-gender") or request.form.get("patientGender") or "Other"
+    patient_phone = request.headers.get("x-patient-phone") or request.form.get("patientPhone") or ""
+    eye_side = request.headers.get("x-eye-side") or request.form.get("eyeSide") or "Right Eye"
+
+    patient_row = None
+    patient_db_id = None
+    session_id = screening_id
+
     headers = get_supabase_headers()
     if headers and SUPABASE_URL:
         try:
-            patient_code = request.headers.get("x-patient-id") or request.form.get("patientId") or ""
-            patient_name = request.headers.get("x-patient-name") or request.form.get("patientName") or ""
-            patient_age = int(request.headers.get("x-patient-age") or request.form.get("patientAge") or 55)
-            patient_gender = request.headers.get("x-patient-gender") or request.form.get("patientGender") or "Other"
-            patient_phone = request.headers.get("x-patient-phone") or request.form.get("patientPhone") or ""
-            eye_side = request.headers.get("x-eye-side") or request.form.get("eyeSide") or "Right Eye"
-
-            patient_row = None
             if patient_code:
                 pat_resp = requests.get(f"{SUPABASE_URL}/rest/v1/patients?patient_id=eq.{patient_code}", headers=headers, timeout=4)
                 if pat_resp.status_code == 200 and pat_resp.json():
@@ -1070,9 +1073,84 @@ def analyze_endpoint():
                             requests.post(f"{SUPABASE_URL}/rest/v1/screening_artifacts", headers=headers, json=art_row, timeout=4)
                         except Exception as art_err:
                             print(f"[Supabase DR Artifact Error] {art_type}: {art_err}")
-                    print(f"[Supabase] DR screening session {session_id} persisted successfully.")
+                    print(f"[Supabase] DR screening session {session_id} persisted successfully.", flush=True)
         except Exception as se:
-            print(f"[Supabase DR Sync Exception] {se}")
+            print(f"[Supabase DR Sync Exception] {se}", flush=True)
+
+    # Always keep local DR screening & patient caches updated for reload resilience
+    try:
+        rec_id = response.get("session_id") or response.get("id") or screening_id
+        created_at_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        date_str = time.strftime("%d %b %Y", time.gmtime())
+        sev_info = severity_result or {}
+        verdict_val = sev_info.get("drSeverity") or "No DR"
+        conf_val = int(round(float(sev_info.get("confidence", 95.0))))
+        prob_val = float(sev_info.get("confidence", 95.0)) / 100.0
+        resolved_pid = patient_code or (patient_row.get("patient_id") if patient_row else "Walk-in")
+        resolved_name = patient_name or (patient_row.get("name") if patient_row else "Walk-in Patient")
+
+        if resolved_name and resolved_name not in ("Walk-in Patient", "Patient information unavailable") and not str(resolved_pid).startswith("PX-"):
+            upsert_patient_cache(patient_row or {
+                "id": patient_db_id or resolved_pid,
+                "patient_id": resolved_pid,
+                "name": resolved_name,
+                "age": patient_age,
+                "gender": patient_gender,
+                "phone": patient_phone,
+                "diabetes_duration": 0,
+                "known_dr": False,
+                "created_at": created_at_iso,
+            })
+
+        dr_rec = {
+            "id": rec_id,
+            "session_id": rec_id,
+            "patientId": resolved_pid,
+            "patientDbId": patient_db_id,
+            "patientName": resolved_name,
+            "patientAge": patient_age,
+            "patientGender": patient_gender,
+            "patientPhone": patient_phone,
+            "eye": eye_side,
+            "eyeSide": eye_side,
+            "screeningType": "dr",
+            "screening_type": "dr",
+            "status": "Completed",
+            "date": date_str,
+            "createdAt": date_str,
+            "created_at": created_at_iso,
+            "drSeverity": verdict_val,
+            "drSeverityLevel": sev_info.get("drSeverityLevel") or verdict_val,
+            "verdict": verdict_val,
+            "diagnosis": sev_info.get("drSeverityLevel") or verdict_val,
+            "severity": sev_info.get("drSeverityLevel") or verdict_val,
+            "confidence": conf_val,
+            "confidenceScore": conf_val,
+            "probability": prob_val,
+            "recommendation": sev_info.get("recommendation") or "",
+            "clinicalRecommendation": sev_info.get("recommendation") or "",
+            "clinicalSummary": sev_info.get("recommendation") or "Diabetic retinopathy screening complete.",
+            "imageOriginal": response.get("artifacts", {}).get("original_fundus") or response.get("artifacts", {}).get("original") or f"/api/screenings/{rec_id}/artifacts/original",
+            "imageLesions": response.get("artifacts", {}).get("lesions") or f"/api/screenings/{rec_id}/artifacts/lesions",
+            "imageAnatomy": response.get("artifacts", {}).get("anatomy") or f"/api/screenings/{rec_id}/artifacts/anatomy",
+            "imageCombined": response.get("artifacts", {}).get("combined") or f"/api/screenings/{rec_id}/artifacts/combined",
+            "imageGradCam": response.get("artifacts", {}).get("gradcam") or f"/api/screenings/{rec_id}/artifacts/gradcam",
+            "imageWorkflow": response.get("artifacts", {}).get("combined") or f"/api/screenings/{rec_id}/artifacts/combined",
+            "imageXai": response.get("artifacts", {}).get("gradcam") or f"/api/screenings/{rec_id}/artifacts/gradcam",
+            "artifacts": response.get("artifacts", {}),
+            "anatomyData": trinay_result.get("anatomy") if trinay_result else None,
+            "lesionData": trinay_result.get("lesions") if trinay_result else None,
+            "model_output": {
+                "severity": sev_info,
+                "trinay": trinay_result,
+                "imageInfo": response.get("imageInfo"),
+            },
+        }
+        existing_cache = load_screenings_cache()
+        filtered_cache = [c for c in existing_cache if c.get("id") != rec_id]
+        save_screenings_cache([dr_rec] + filtered_cache)
+    except Exception as ce:
+        print(f"[Screening Cache Error DR] {ce}", flush=True)
 
     return jsonify(response)
 
@@ -1335,6 +1413,8 @@ def cataract_analyze_endpoint():
                 "createdAt": date_str,
                 "created_at": created_at_iso,
                 "cataractPrediction": pred_v,
+                "cataractProbability": prob_v,
+                "normalProbability": float(1.0 - prob_v),
                 "verdict": pred_v,
                 "diagnosis": "Suspected Cataract" if pred_v == "CATARACT" else "Normal",
                 "severity": "Suspected Cataract" if pred_v == "CATARACT" else "Normal",
@@ -1891,31 +1971,6 @@ def upload_report_pdf_endpoint(screening_id):
 
 
 # ============================================================
-# TRINAY RAG & VOICE ENDPOINTS
-# ============================================================
-
-@app.route("/api/ml/trinay/ask", methods=["POST"])
-@app.route("/ml/trinay/ask", methods=["POST"])
-def trinay_ask_endpoint():
-    """TRINAY RAG Question Answering."""
-    from backend.trinay_adapter import ask_trinay
-    data = request.get_json(silent=True) or {}
-    question = data.get("question", "")
-    current_case = data.get("current_case") or data.get("currentCase")
-    language = data.get("language", "English")
-    speak = bool(data.get("speak", True))
-
-    if not question:
-        return jsonify({"error": "No question provided"}), 400
-
-    try:
-        result = ask_trinay(question, current_case=current_case, language=language, speak=speak)
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({"error": f"TRINAY RAG query failed: {e}", "trace": traceback.format_exc()}), 500
-
-
-# ============================================================
 # AUTHENTICATION, PATIENTS & ADMIN ENDPOINTS
 # (Supabase config & get_supabase_headers defined at top of file)
 # ============================================================
@@ -2056,7 +2111,101 @@ def delete_patient_endpoint(patient_id):
             save_screenings_cache(filtered)
     except Exception as ce:
         print(f"[Delete Patient Cache Warning] {ce}")
+    try:
+        p_cached = load_patients_cache()
+        p_filtered = [
+            p for p in p_cached
+            if str(p.get("patient_id")) != str(patient_id) and str(p.get("id")) != str(patient_id)
+        ]
+        if len(p_filtered) != len(p_cached):
+            save_patients_cache(p_filtered)
+    except Exception as pe:
+        print(f"[Delete Patient Local Cache Warning] {pe}")
     return jsonify({"success": True, "message": "Patient and associated records deleted successfully."})
+
+
+PATIENTS_CACHE_FILE = os.path.join(PROJECT_ROOT, "uploads", "patients_cache.json")
+_patients_cache_lock = threading.Lock()
+
+def load_patients_cache():
+    records = []
+    try:
+        with _patients_cache_lock:
+            if os.path.exists(PATIENTS_CACHE_FILE) and os.path.getsize(PATIENTS_CACHE_FILE) > 0:
+                with open(PATIENTS_CACHE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        records = data
+    except Exception as e:
+        print(f"[Load Patients Cache Warning] {e}", flush=True)
+
+    if not records:
+        derived = []
+        seen_pids = set()
+        for s in load_screenings_cache():
+            pid = str(s.get("patientId") or "").strip()
+            pname = str(s.get("patientName") or "").strip()
+            if not pid or pid.startswith("PX-") or not pname or pname in ("Walk-in Patient", "Patient information unavailable"):
+                continue
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            derived.append({
+                "id": s.get("patientDbId") or pid,
+                "patient_id": pid,
+                "name": pname,
+                "age": s.get("patientAge") or 50,
+                "gender": s.get("patientGender") or "Other",
+                "phone": s.get("patientPhone") or "",
+                "diabetes_duration": 0,
+                "known_dr": False,
+                "created_at": s.get("created_at") or "",
+            })
+        if derived:
+            save_patients_cache(derived)
+            return derived
+    return records
+
+def save_patients_cache(records):
+    if not isinstance(records, list):
+        return False
+    try:
+        with _patients_cache_lock:
+            clean_records = _sanitize_for_json(records)
+            seen = set()
+            deduped = []
+            for rec in clean_records:
+                if not isinstance(rec, dict):
+                    continue
+                key = str(rec.get("patient_id") or rec.get("id") or "").strip()
+                if key and key in seen:
+                    continue
+                if key:
+                    seen.add(key)
+                deduped.append(rec)
+            os.makedirs(os.path.dirname(PATIENTS_CACHE_FILE), exist_ok=True)
+            temp_path = f"{PATIENTS_CACHE_FILE}.tmp.{os.getpid()}"
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(deduped, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, PATIENTS_CACHE_FILE)
+            return True
+    except Exception as e:
+        print(f"[Save Patients Cache Error] {e}", flush=True)
+        return False
+
+def upsert_patient_cache(record):
+    if not isinstance(record, dict):
+        return
+    key_pid = str(record.get("patient_id") or "").strip()
+    key_id = str(record.get("id") or "").strip()
+    existing = load_patients_cache()
+    filtered = [
+        p for p in existing
+        if not ((key_pid and str(p.get("patient_id")) == key_pid) or (key_id and str(p.get("id")) == key_id))
+    ]
+    save_patients_cache([record] + filtered)
 
 
 @app.route("/api/patients", methods=["GET", "OPTIONS"])
@@ -2073,10 +2222,13 @@ def get_patients_endpoint():
             )
             if resp.status_code == 200:
                 patients_list = resp.json() or []
-                return jsonify({"success": True, "patients": patients_list, "data": patients_list})
+                if patients_list or SUPABASE_SERVICE_ROLE_KEY:
+                    save_patients_cache(patients_list)
+                    return jsonify({"success": True, "patients": patients_list, "data": patients_list})
         except Exception as e:
-            print(f"[Get Patients Warning] {e}")
-    return jsonify({"success": True, "patients": [], "data": []})
+            print(f"[Get Patients Warning] {e}", flush=True)
+    cached_patients = load_patients_cache()
+    return jsonify({"success": True, "patients": cached_patients, "data": cached_patients})
 
 
 @app.route("/api/patients", methods=["POST", "OPTIONS"])
@@ -2112,21 +2264,25 @@ def create_patient_endpoint():
             check_resp = requests.get(f"{SUPABASE_URL}/rest/v1/patients?patient_id=eq.{patient_id}", headers=headers, timeout=5)
             if check_resp.status_code == 200 and check_resp.json():
                 existing = check_resp.json()[0]
-                return jsonify({"success": True, "patient": existing, "data": existing})
+                upsert_patient_cache(existing)
+                return jsonify({"success": True, "patient": existing, "data": existing, "persistedToSupabase": True})
 
             # 2. Insert into public.patients
             inserted, err_info = supabase_insert_patient(headers, payload, request)
             if inserted:
                 print(f"[Supabase] Successfully inserted patient {patient_id} (ID: {inserted.get('id')})", flush=True)
-                return jsonify({"success": True, "patient": inserted, "data": inserted})
-            else:
-                code, err_text = err_info or (502, "Unknown error")
-                return jsonify({"success": False, "error": f"Database insert failed ({code}): {err_text}"}), 502
+                upsert_patient_cache(inserted)
+                return jsonify({"success": True, "patient": inserted, "data": inserted, "persistedToSupabase": True})
         except Exception as e:
-            print(f"[Create Patient Warning] {e}")
-            return jsonify({"success": False, "error": f"Database request failed: {e}"}), 502
+            print(f"[Create Patient Warning] {e}", flush=True)
 
-    return jsonify({"success": False, "error": "Supabase is not configured or session token is missing."}), 503
+    local_record = {
+        **payload,
+        "id": patient_id,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    upsert_patient_cache(local_record)
+    return jsonify({"success": True, "patient": local_record, "data": local_record, "persistedToSupabase": False})
 
 
 
@@ -2167,6 +2323,25 @@ def load_screenings_cache():
                 with open(SCREENINGS_CACHE_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     if isinstance(data, list):
+                        for rec in data:
+                            if isinstance(rec, dict) and rec.get("cataractProbability") is None:
+                                model_out = rec.get("model_output") if isinstance(rec.get("model_output"), dict) else {}
+                                res_obj = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+                                cat_info = model_out.get("cataract") if isinstance(model_out.get("cataract"), dict) else (
+                                    res_obj.get("cataract") if isinstance(res_obj.get("cataract"), dict) else {}
+                                )
+                                raw_cat = cat_info.get("cataractProbability")
+                                if raw_cat is None:
+                                    raw_cat = rec.get("probability")
+                                if raw_cat is not None:
+                                    try:
+                                        cat_val = float(raw_cat)
+                                        rec["cataractProbability"] = cat_val
+                                        if rec.get("normalProbability") is None:
+                                            raw_norm = cat_info.get("normalProbability")
+                                            rec["normalProbability"] = float(raw_norm) if raw_norm is not None else float(1.0 - cat_val)
+                                    except (TypeError, ValueError):
+                                        pass
                         return data
     except Exception as e:
         print(f"[Load Screenings Cache Warning] {e}", flush=True)
@@ -2262,11 +2437,13 @@ def get_screening_by_id_endpoint(screening_id):
                     if art_type:
                         artifacts_dict[art_type] = f"/api/screenings/{session_id_val}/artifacts/{art_type}"
 
-                cat_p = float(prob_val) if prob_val is not None else 0.0
-                norm_p = float(1.0 - cat_p)
-
                 model_out = res.get("model_output") or {}
                 measurements = res.get("measurements") or {}
+                cat_model = model_out.get("cataract") if isinstance(model_out, dict) and isinstance(model_out.get("cataract"), dict) else {}
+                cat_raw = cat_model.get("cataractProbability") if cat_model.get("cataractProbability") is not None else prob_val
+                cat_p = float(cat_raw) if cat_raw is not None else None
+                norm_raw = cat_model.get("normalProbability")
+                norm_p = float(norm_raw) if norm_raw is not None else (float(1.0 - cat_p) if cat_p is not None else None)
 
                 rec = {
                     "id": s.get("id"),
@@ -2451,6 +2628,11 @@ def get_screenings_endpoint():
 
                     model_out = res.get("model_output") or {}
                     measurements = res.get("measurements") or {}
+                    cat_model = model_out.get("cataract") if isinstance(model_out, dict) and isinstance(model_out.get("cataract"), dict) else {}
+                    cat_raw = cat_model.get("cataractProbability") if cat_model.get("cataractProbability") is not None else prob_val
+                    cat_p = float(cat_raw) if cat_raw is not None else None
+                    norm_raw = cat_model.get("normalProbability")
+                    norm_p = float(norm_raw) if norm_raw is not None else (float(1.0 - cat_p) if cat_p is not None else None)
 
                     rec = {
                         "id": s.get("id"),
@@ -2472,6 +2654,8 @@ def get_screenings_endpoint():
                         "drSeverity": res.get("severity") or res.get("verdict") or "No DR",
                         "drSeverityLevel": res.get("severity") or "Normal",
                         "cataractPrediction": res.get("verdict") or "NORMAL",
+                        "cataractProbability": cat_p,
+                        "normalProbability": norm_p,
                         "glaucomaPrediction": res.get("verdict") or "NORMAL",
                         "verdict": res.get("verdict") or "NORMAL",
                         "diagnosis": res.get("severity") or res.get("verdict") or "Normal",
@@ -2573,8 +2757,9 @@ def get_screenings_endpoint():
                         }
                     }
                     formatted.append(rec)
-                save_screenings_cache(formatted)
-                return jsonify({"success": True, "screenings": formatted, "data": formatted})
+                if formatted or SUPABASE_SERVICE_ROLE_KEY:
+                    save_screenings_cache(formatted)
+                    return jsonify({"success": True, "screenings": formatted, "data": formatted})
         except Exception as e:
             print(f"[Get Screenings Warning] {e}")
     # Return local cache if available on timeout or error
