@@ -20,6 +20,9 @@ import {
   Info,
   X,
   ExternalLink,
+  Mail,
+  Phone,
+  UserPlus,
 } from 'lucide-react';
 import trinayLogo from '../assets/logo.png';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
@@ -44,9 +47,16 @@ interface ConditionDetail {
 }
 
 export const LoginPage: React.FC = () => {
-  const { loginWithCredentials } = useApp();
+  const { loginWithCredentials, registerAccount } = useApp();
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [regFullName, setRegFullName] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPhone, setRegPhone] = useState('');
+  const [regRole, setRegRole] = useState<'specialist' | 'nurse' | 'admin'>('specialist');
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirmPassword, setRegConfirmPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [selectedCondition, setSelectedCondition] = useState<ConditionDetail | null>(null);
@@ -116,6 +126,51 @@ export const LoginPage: React.FC = () => {
     setIdentifier(roleEmail);
     setPassword('password');
     setError(null);
+  };
+
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    const trimmedName = regFullName.trim();
+    const trimmedEmail = regEmail.trim().toLowerCase();
+    const trimmedPass = regPassword.trim();
+    const trimmedConfirm = regConfirmPassword.trim();
+
+    if (trimmedName.length < 2) {
+      setError('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (!trimmedEmail || !trimmedEmail.includes('@') || !trimmedEmail.split('@')[1]?.includes('.')) {
+      setError('Please enter a valid email address.');
+      return;
+    }
+    if (trimmedPass.length < 6) {
+      setError('Password must be at least 6 characters long.');
+      return;
+    }
+    if (trimmedPass !== trimmedConfirm) {
+      setError('Passwords do not match. Please re-enter carefully.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await registerAccount({
+        fullName: trimmedName,
+        email: trimmedEmail,
+        password: trimmedPass,
+        phone: regPhone.trim(),
+        role: regRole,
+      });
+      if (!res.success) {
+        setError(res.error || 'Could not create clinician account.');
+      }
+    } catch {
+      setError('Registration failed. Please check your details and try again.');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const conditionsData: ConditionDetail[] = [
@@ -340,11 +395,47 @@ export const LoginPage: React.FC = () => {
                     <img src={trinayLogo} alt="TRINAY Logo" className="w-full h-full object-contain" />
                   </div>
                   <h2 className="text-xl font-bold text-white tracking-wide">
-                    Clinician Authentication
+                    {authMode === 'login' ? 'Clinician Authentication' : 'Create Doctor Account'}
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Enter credentials or sign in with Google / Gmail
+                    {authMode === 'login'
+                      ? 'Enter credentials or sign in with Google / Gmail'
+                      : 'Register account, then scan Authenticator QR to access Dashboard'}
                   </p>
+
+                  {/* Auth Mode Tabs */}
+                  <div className="mt-4 grid grid-cols-2 gap-1.5 p-1 bg-slate-800/80 border border-slate-700/80 rounded-xl">
+                    <button
+                      type="button"
+                      id="switch-to-login-tab"
+                      onClick={() => {
+                        setAuthMode('login');
+                        setError(null);
+                      }}
+                      className={`py-1.5 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        authMode === 'login'
+                          ? 'bg-[#0284C7] text-white shadow-sm'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      id="switch-to-register-tab"
+                      onClick={() => {
+                        setAuthMode('register');
+                        setError(null);
+                      }}
+                      className={`py-1.5 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        authMode === 'register'
+                          ? 'bg-[#0284C7] text-white shadow-sm'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Create New Account
+                    </button>
+                  </div>
                 </div>
 
                 {/* Form */}
@@ -356,105 +447,296 @@ export const LoginPage: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Gmail Service OAuth Button */}
-                  <button
-                    type="button"
-                    onClick={handleGmailSignIn}
-                    disabled={isLoading}
-                    className="w-full flex items-center justify-center gap-3 py-2.5 px-4 bg-white hover:bg-slate-100 text-slate-800 font-bold rounded-xl shadow-md transition-all text-sm cursor-pointer disabled:opacity-70"
-                  >
-                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
-                      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
-                      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
-                      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
-                      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
-                    </svg>
-                    <span>Sign In with Gmail / Google</span>
-                  </button>
-
-                  {/* Divider */}
-                  <div className="relative flex items-center justify-center my-3.5">
-                    <div className="border-t border-slate-800 w-full"></div>
-                    <span className="bg-slate-900 px-3 text-[10px] font-bold tracking-wider uppercase text-slate-400 shrink-0">
-                      Or Clinician Details
-                    </span>
-                    <div className="border-t border-slate-800 w-full"></div>
-                  </div>
-
-                  <form onSubmit={handleSubmit} className="space-y-3.5">
-                    {/* Gmail / User ID */}
-                    <div>
-                      <label
-                        htmlFor="login-identifier"
-                        className="block text-xs font-semibold text-slate-300 mb-1.5"
+                  {authMode === 'login' ? (
+                    <>
+                      {/* Gmail Service OAuth Button */}
+                      <button
+                        type="button"
+                        onClick={handleGmailSignIn}
+                        disabled={isLoading}
+                        className="w-full flex items-center justify-center gap-3 py-2.5 px-4 bg-white hover:bg-slate-100 text-slate-800 font-bold rounded-xl shadow-md transition-all text-sm cursor-pointer disabled:opacity-70"
                       >
-                        Gmail / Clinician ID
-                      </label>
-                      <div className="relative">
-                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                          <User className="w-4 h-4" />
+                        <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                          <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                          <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                          <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+                          <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+                        </svg>
+                        <span>Sign In with Gmail / Google</span>
+                      </button>
+
+                      {/* Divider */}
+                      <div className="relative flex items-center justify-center my-3.5">
+                        <div className="border-t border-slate-800 w-full"></div>
+                        <span className="bg-slate-900 px-3 text-[10px] font-bold tracking-wider uppercase text-slate-400 shrink-0">
+                          Or Clinician Details
+                        </span>
+                        <div className="border-t border-slate-800 w-full"></div>
+                      </div>
+
+                      <form onSubmit={handleSubmit} className="space-y-3.5">
+                        {/* Gmail / User ID */}
+                        <div>
+                          <label
+                            htmlFor="login-identifier"
+                            className="block text-xs font-semibold text-slate-300 mb-1.5"
+                          >
+                            Gmail / Clinician ID
+                          </label>
+                          <div className="relative">
+                            <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                              <User className="w-4 h-4" />
+                            </div>
+                            <input
+                              id="login-identifier"
+                              type="text"
+                              required
+                              autoComplete="username"
+                              value={identifier}
+                              onChange={(e) => {
+                                setIdentifier(e.target.value);
+                                setError(null);
+                              }}
+                              placeholder="doctor@gmail.com"
+                              className="w-full pl-10 pr-3.5 py-2.5 bg-slate-800/90 border border-slate-700 rounded-xl text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7] transition-colors"
+                            />
+                          </div>
                         </div>
-                        <input
-                          id="login-identifier"
-                          type="text"
-                          required
-                          autoComplete="username"
-                          value={identifier}
-                          onChange={(e) => {
-                            setIdentifier(e.target.value);
+
+                        {/* Password */}
+                        <div>
+                          <label
+                            htmlFor="login-password"
+                            className="block text-xs font-semibold text-slate-300 mb-1.5"
+                          >
+                            Password
+                          </label>
+                          <div className="relative">
+                            <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                              <Lock className="w-4 h-4" />
+                            </div>
+                            <input
+                              id="login-password"
+                              type="password"
+                              required
+                              autoComplete="current-password"
+                              value={password}
+                              onChange={(e) => {
+                                setPassword(e.target.value);
+                                setError(null);
+                              }}
+                              placeholder="••••••••"
+                              className="w-full pl-10 pr-3.5 py-2.5 bg-slate-800/90 border border-slate-700 rounded-xl text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7] transition-colors"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Log In Button */}
+                        <button
+                          id="login-submit-btn"
+                          type="submit"
+                          disabled={isLoading}
+                          className="w-full flex items-center justify-center gap-2 py-3 px-4 bg-[#0284C7] hover:bg-sky-600 active:bg-sky-700 text-white font-bold rounded-xl shadow-lg shadow-sky-950/50 transition-all text-sm mt-1 disabled:opacity-70 cursor-pointer"
+                        >
+                          {isLoading ? (
+                            <span>Authenticating Clinician...</span>
+                          ) : (
+                            <>
+                              <span>Sign In to Dashboard</span>
+                              <ArrowRight className="w-4 h-4" />
+                            </>
+                          )}
+                        </button>
+                      </form>
+
+                      <div className="pt-2 text-center border-t border-slate-800/80">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthMode('register');
                             setError(null);
                           }}
-                          placeholder="doctor@gmail.com"
-                          className="w-full pl-10 pr-3.5 py-2.5 bg-slate-800/90 border border-slate-700 rounded-xl text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7] transition-colors"
-                        />
+                          className="text-xs font-semibold text-sky-400 hover:text-sky-300 transition-colors cursor-pointer"
+                        >
+                          New doctor or clinician? Create New Account →
+                        </button>
                       </div>
-                    </div>
-
-                    {/* Password */}
-                    <div>
-                      <label
-                        htmlFor="login-password"
-                        className="block text-xs font-semibold text-slate-300 mb-1.5"
-                      >
-                        Password
-                      </label>
-                      <div className="relative">
-                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                          <Lock className="w-4 h-4" />
+                    </>
+                  ) : (
+                    <form onSubmit={handleRegisterSubmit} className="space-y-3">
+                      {/* Full Name & Role */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor="reg-fullname" className="block text-xs font-semibold text-slate-300 mb-1">
+                            Full Name <span className="text-rose-400">*</span>
+                          </label>
+                          <div className="relative">
+                            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+                              <User className="w-3.5 h-3.5" />
+                            </div>
+                            <input
+                              id="reg-fullname"
+                              type="text"
+                              required
+                              value={regFullName}
+                              onChange={(e) => {
+                                setRegFullName(e.target.value);
+                                setError(null);
+                              }}
+                              placeholder="Dr. Full Name"
+                              className="w-full pl-9 pr-3 py-2 bg-slate-800/90 border border-slate-700 rounded-xl text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7]"
+                            />
+                          </div>
                         </div>
-                        <input
-                          id="login-password"
-                          type="password"
-                          required
-                          autoComplete="current-password"
-                          value={password}
-                          onChange={(e) => {
-                            setPassword(e.target.value);
+
+                        <div>
+                          <label htmlFor="reg-role" className="block text-xs font-semibold text-slate-300 mb-1">
+                            Role
+                          </label>
+                          <select
+                            id="reg-role"
+                            value={regRole}
+                            onChange={(e) => setRegRole(e.target.value as 'specialist' | 'nurse' | 'admin')}
+                            className="w-full px-3 py-2 bg-slate-800/90 border border-slate-700 rounded-xl text-xs sm:text-sm text-slate-100 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7] cursor-pointer"
+                          >
+                            <option value="specialist">Doctor / Ophthalmologist</option>
+                            <option value="nurse">Nurse / Screener</option>
+                            <option value="admin">Administrator</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      {/* Email */}
+                      <div>
+                        <label htmlFor="reg-email" className="block text-xs font-semibold text-slate-300 mb-1">
+                          Email / Gmail <span className="text-rose-400">*</span>
+                        </label>
+                        <div className="relative">
+                          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+                            <Mail className="w-3.5 h-3.5" />
+                          </div>
+                          <input
+                            id="reg-email"
+                            type="email"
+                            required
+                            autoComplete="email"
+                            value={regEmail}
+                            onChange={(e) => {
+                              setRegEmail(e.target.value);
+                              setError(null);
+                            }}
+                            placeholder="doctor@gmail.com"
+                            className="w-full pl-9 pr-3 py-2 bg-slate-800/90 border border-slate-700 rounded-xl text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7]"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Mobile / Contact Number */}
+                      <div>
+                        <label htmlFor="reg-phone" className="block text-xs font-semibold text-slate-300 mb-1">
+                          Contact Number
+                        </label>
+                        <div className="relative">
+                          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+                            <Phone className="w-3.5 h-3.5" />
+                          </div>
+                          <input
+                            id="reg-phone"
+                            type="tel"
+                            value={regPhone}
+                            onChange={(e) => {
+                              setRegPhone(e.target.value);
+                              setError(null);
+                            }}
+                            placeholder="+91 98200 00000"
+                            className="w-full pl-9 pr-3 py-2 bg-slate-800/90 border border-slate-700 rounded-xl text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7]"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Password & Confirm Password */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor="reg-password" className="block text-xs font-semibold text-slate-300 mb-1">
+                            Password <span className="text-rose-400">*</span>
+                          </label>
+                          <div className="relative">
+                            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+                              <Lock className="w-3.5 h-3.5" />
+                            </div>
+                            <input
+                              id="reg-password"
+                              type="password"
+                              required
+                              minLength={6}
+                              autoComplete="new-password"
+                              value={regPassword}
+                              onChange={(e) => {
+                                setRegPassword(e.target.value);
+                                setError(null);
+                              }}
+                              placeholder="Min 6 chars"
+                              className="w-full pl-9 pr-3 py-2 bg-slate-800/90 border border-slate-700 rounded-xl text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7]"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="reg-confirm-password" className="block text-xs font-semibold text-slate-300 mb-1">
+                            Confirm Password <span className="text-rose-400">*</span>
+                          </label>
+                          <div className="relative">
+                            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+                              <Lock className="w-3.5 h-3.5" />
+                            </div>
+                            <input
+                              id="reg-confirm-password"
+                              type="password"
+                              required
+                              minLength={6}
+                              autoComplete="new-password"
+                              value={regConfirmPassword}
+                              onChange={(e) => {
+                                setRegConfirmPassword(e.target.value);
+                                setError(null);
+                              }}
+                              placeholder="Re-enter"
+                              className="w-full pl-9 pr-3 py-2 bg-slate-800/90 border border-slate-700 rounded-xl text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        id="register-submit-btn"
+                        type="submit"
+                        disabled={isLoading}
+                        className="w-full flex items-center justify-center gap-2 py-3 px-4 bg-[#0284C7] hover:bg-sky-600 active:bg-sky-700 text-white font-bold rounded-xl shadow-lg shadow-sky-950/50 transition-all text-sm mt-1 disabled:opacity-70 cursor-pointer"
+                      >
+                        {isLoading ? (
+                          <span>Creating Account &amp; Preparing Authenticator QR...</span>
+                        ) : (
+                          <>
+                            <UserPlus className="w-4 h-4" />
+                            <span>Create Account &amp; Setup Authenticator</span>
+                          </>
+                        )}
+                      </button>
+
+                      <div className="pt-2 text-center border-t border-slate-800/80">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthMode('login');
                             setError(null);
                           }}
-                          placeholder="••••••••"
-                          className="w-full pl-10 pr-3.5 py-2.5 bg-slate-800/90 border border-slate-700 rounded-xl text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-[#0284C7] focus:ring-1 focus:ring-[#0284C7] transition-colors"
-                        />
+                          className="text-xs font-semibold text-sky-400 hover:text-sky-300 transition-colors cursor-pointer"
+                        >
+                          ← Already have an account? Sign In
+                        </button>
                       </div>
-                    </div>
-
-                    {/* Log In Button */}
-                    <button
-                      id="login-submit-btn"
-                      type="submit"
-                      disabled={isLoading}
-                      className="w-full flex items-center justify-center gap-2 py-3 px-4 bg-[#0284C7] hover:bg-sky-600 active:bg-sky-700 text-white font-bold rounded-xl shadow-lg shadow-sky-950/50 transition-all text-sm mt-1 disabled:opacity-70 cursor-pointer"
-                    >
-                      {isLoading ? (
-                        <span>Authenticating Clinician...</span>
-                      ) : (
-                        <>
-                          <span>Sign In to Dashboard</span>
-                          <ArrowRight className="w-4 h-4" />
-                        </>
-                      )}
-                    </button>
-                  </form>
+                    </form>
+                  )}
                 </div>
               </div>
             </div>

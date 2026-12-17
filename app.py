@@ -66,15 +66,25 @@ def _extract_bearer_token(req=None):
         pass
     return ""
 
+def _build_service_role_headers():
+    if not SUPABASE_SERVICE_ROLE_KEY:
+        return None
+    if SUPABASE_SERVICE_ROLE_KEY.startswith("sb_secret_"):
+        return {
+            "apikey": SUPABASE_SERVICE_ROLE_KEY,
+            "Content-Type": "application/json",
+        }
+    return {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type": "application/json",
+    }
+
 def get_supabase_headers(req=None):
     if not SUPABASE_URL:
         return None
     if SUPABASE_SERVICE_ROLE_KEY:
-        return {
-            "apikey": SUPABASE_SERVICE_ROLE_KEY,
-            "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
-            "Content-Type": "application/json",
-        }
+        return _build_service_role_headers()
     token = _extract_bearer_token(req)
     if SUPABASE_ANON_KEY and token:
         return {
@@ -2088,6 +2098,158 @@ def auth_login_endpoint():
             print(f"[Auth Exception] {e}")
 
     return jsonify({"success": True, "email": target_email})
+
+
+@app.route("/api/auth/register", methods=["POST", "OPTIONS"])
+def auth_register_endpoint():
+    if request.method == "OPTIONS":
+        return jsonify({"success": True}), 200
+
+    data = request.get_json(silent=True) or {}
+    full_name = (data.get("fullName") or data.get("name") or "").strip()
+    email = (data.get("email") or "").strip().lower()
+    password = (data.get("password") or "").strip()
+    phone = (data.get("phone") or data.get("contactNo") or "").strip()
+    raw_role = (data.get("role") or "specialist").strip().upper()
+
+    if raw_role in ("DOCTOR", "OPHTHALMOLOGIST"):
+        raw_role = "SPECIALIST"
+    if raw_role not in ("SPECIALIST", "NURSE", "ADMIN"):
+        raw_role = "SPECIALIST"
+
+    if len(full_name) < 2:
+        return jsonify({"success": False, "error": "Full name must be at least 2 characters."}), 400
+    if not email or "@" not in email or "." not in email.split("@", 1)[-1]:
+        return jsonify({"success": False, "error": "Please enter a valid email address."}), 400
+    if len(password) < 6:
+        return jsonify({"success": False, "error": "Password must be at least 6 characters long."}), 400
+
+    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+        return jsonify({"success": False, "error": "Supabase configuration missing in environment."}), 503
+
+    if not SUPABASE_SERVICE_ROLE_KEY:
+        return jsonify({
+            "success": False,
+            "code": "SERVICE_ROLE_MISSING",
+            "error": "Server account provisioning requires SUPABASE_SERVICE_ROLE_KEY in .env."
+        }), 503
+
+    admin_headers = _build_service_role_headers()
+
+    try:
+        # 1. Check duplicate email in public.profiles
+        existing_resp = requests.get(
+            f"{SUPABASE_URL}/rest/v1/profiles?email=ilike.{email}&select=id,email&limit=1",
+            headers=admin_headers,
+            timeout=5,
+        )
+        if existing_resp.status_code == 200 and existing_resp.json():
+            return jsonify({"success": False, "error": f"An account with email '{email}' already exists."}), 409
+
+        # 2. Create user in Supabase Auth (auth.users stores bcrypt-hashed password)
+        gmail_val = email if email.endswith("@gmail.com") else ""
+        create_resp = requests.post(
+            f"{SUPABASE_URL}/auth/v1/admin/users",
+            headers=admin_headers,
+            json={
+                "email": email,
+                "password": password,
+                "email_confirm": True,
+                "user_metadata": {
+                    "full_name": full_name,
+                    "name": full_name,
+                    "phone": phone,
+                    "contact_no": phone,
+                    "gmail": gmail_val,
+                    "role": raw_role,
+                    "status": "ACTIVE",
+                },
+            },
+            timeout=8,
+        )
+
+        if create_resp.status_code not in (200, 201):
+            err_json = {}
+            try:
+                err_json = create_resp.json()
+            except Exception:
+                pass
+            err_msg = err_json.get("msg") or err_json.get("message") or err_json.get("error_description") or "Failed to create account."
+            status_code = 409 if ("already" in err_msg.lower() or "exists" in err_msg.lower()) else 400
+            return jsonify({"success": False, "error": err_msg}), status_code
+
+        created_user = create_resp.json() or {}
+        user_id = created_user.get("id")
+        if not user_id:
+            return jsonify({"success": False, "error": "Account created without user ID."}), 500
+
+        # 3. Sync profile record in public.profiles using identical UUID
+        profile_payload_full = {
+            "id": user_id,
+            "full_name": full_name,
+            "email": email,
+            "phone": phone or None,
+            "contact_no": phone or None,
+            "gmail": gmail_val or None,
+            "role": raw_role,
+            "status": "ACTIVE",
+        }
+        profile_headers = {**admin_headers, "Prefer": "resolution=merge-duplicates,return=representation"}
+        prof_resp = requests.post(
+            f"{SUPABASE_URL}/rest/v1/profiles",
+            headers=profile_headers,
+            json=profile_payload_full,
+            timeout=5,
+        )
+        if prof_resp.status_code not in (200, 201):
+            # Fallback if optional columns are absent in schema
+            profile_payload_min = {
+                "id": user_id,
+                "full_name": full_name,
+                "email": email,
+                "phone": phone or None,
+                "role": raw_role,
+                "status": "ACTIVE",
+            }
+            prof_resp = requests.post(
+                f"{SUPABASE_URL}/rest/v1/profiles",
+                headers=profile_headers,
+                json=profile_payload_min,
+                timeout=5,
+            )
+
+        if prof_resp.status_code not in (200, 201):
+            try:
+                requests.delete(f"{SUPABASE_URL}/auth/v1/admin/users/{user_id}", headers=admin_headers, timeout=5)
+            except Exception:
+                pass
+            return jsonify({"success": False, "error": "Failed to sync clinician profile record in database."}), 500
+
+        # 4. Sign in immediately so frontend enters TOTP QR enrollment with live session
+        token_resp = requests.post(
+            f"{SUPABASE_URL}/auth/v1/token?grant_type=password",
+            headers={"apikey": SUPABASE_ANON_KEY, "Content-Type": "application/json"},
+            json={"email": email, "password": password},
+            timeout=8,
+        )
+        session_data = token_resp.json() if token_resp.status_code == 200 else {}
+        return jsonify({
+            "success": True,
+            "user": {
+                "id": user_id,
+                "name": full_name,
+                "email": email,
+                "role": raw_role.lower(),
+                "phone": phone,
+            },
+            "session": {
+                "access_token": session_data.get("access_token"),
+                "refresh_token": session_data.get("refresh_token"),
+            } if session_data.get("access_token") else None,
+        }), 201
+    except Exception as e:
+        print(f"[Auth Register Exception] {e}")
+        return jsonify({"success": False, "error": f"Registration failed: {str(e)}"}), 500
 
 
 @app.route("/api/patients/<patient_id>", methods=["DELETE"])

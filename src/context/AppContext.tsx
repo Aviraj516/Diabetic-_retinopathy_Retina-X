@@ -212,6 +212,13 @@ interface AppContextType {
   pendingFactorId: string | null;
   users: UserAccount[];
   loginWithCredentials: (email: string, pass: string, contactNo?: string) => Promise<{ success: boolean; error?: string }>;
+  registerAccount: (payload: {
+    fullName: string;
+    email: string;
+    password: string;
+    phone?: string;
+    role?: UserRole;
+  }) => Promise<{ success: boolean; error?: string }>;
   confirmTwoFactorLogin: () => Promise<void>;
   cancelTwoFactor: () => Promise<void>;
   switchToTwoFactorChallenge: (factorId?: string) => void;
@@ -1236,6 +1243,171 @@ const INITIAL_GLAUCOMA: GlaucomaScreeningRecord[] = [];
     };
   };
 
+  const registerAccount = async (payload: {
+    fullName: string;
+    email: string;
+    password: string;
+    phone?: string;
+    role?: UserRole;
+  }): Promise<{ success: boolean; error?: string }> => {
+    const cleanName = (payload.fullName || '').trim();
+    const cleanEmail = (payload.email || '').trim().toLowerCase();
+    const cleanPass = (payload.password || '').trim();
+    const cleanPhone = (payload.phone || '').trim();
+    const cleanRole: UserRole =
+      payload.role === 'admin' || payload.role === 'nurse' || payload.role === 'specialist'
+        ? payload.role
+        : 'specialist';
+    const rawRoleUpper = cleanRole.toUpperCase();
+    const gmailVal = cleanEmail.endsWith('@gmail.com') ? cleanEmail : '';
+
+    if (cleanName.length < 2) {
+      return { success: false, error: 'Full name must be at least 2 characters.' };
+    }
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return { success: false, error: 'Please enter a valid email address.' };
+    }
+    if (cleanPass.length < 6) {
+      return { success: false, error: 'Password must be at least 6 characters long.' };
+    }
+    if (!isSupabaseConfigured()) {
+      return {
+        success: false,
+        error: 'Supabase database configuration missing. Please check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env',
+      };
+    }
+
+    const syncProfileRow = async (userId: string) => {
+      const fullPayload: Record<string, any> = {
+        id: userId,
+        full_name: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone || null,
+        contact_no: cleanPhone || null,
+        gmail: gmailVal || null,
+        role: rawRoleUpper,
+        status: 'ACTIVE',
+      };
+      const { error: upErr } = await supabase.from('profiles').upsert([fullPayload], { onConflict: 'id' });
+      if (upErr) {
+        await supabase.from('profiles').upsert(
+          [
+            {
+              id: userId,
+              full_name: cleanName,
+              email: cleanEmail,
+              phone: cleanPhone || null,
+              role: rawRoleUpper,
+              status: 'ACTIVE',
+            },
+          ],
+          { onConflict: 'id' }
+        );
+      }
+    };
+
+    // 1. Primary path: server-side provisioning endpoint (/api/auth/register)
+    let fallbackAllowed = false;
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: cleanName,
+          email: cleanEmail,
+          password: cleanPass,
+          phone: cleanPhone,
+          role: cleanRole,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+
+      if (res.ok && data?.success) {
+        if (data.session?.access_token && data.session?.refresh_token) {
+          await supabase.auth.setSession({
+            access_token: data.session.access_token,
+            refresh_token: data.session.refresh_token,
+          });
+        } else {
+          await supabase.auth.signInWithPassword({ email: cleanEmail, password: cleanPass });
+        }
+
+        const { data: userData } = await supabase.auth.getUser();
+        if (userData?.user) {
+          const profile = await loadUserProfileFromDatabase(userData.user, usersRef.current);
+          setPendingUser(profile);
+          setPendingFactorId(null);
+          setAuthStage('mfa-enroll');
+          setCurrentUser(null);
+          refreshUsers().catch(() => {});
+          return { success: true };
+        }
+      } else if (data?.code === 'SERVICE_ROLE_MISSING' || res.status === 404) {
+        fallbackAllowed = true;
+      } else if (data?.error) {
+        return { success: false, error: data.error };
+      }
+    } catch {
+      fallbackAllowed = true;
+    }
+
+    // 2. Fallback path: direct Supabase client signUp (if public signups are enabled)
+    if (fallbackAllowed) {
+      try {
+        const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({
+          email: cleanEmail,
+          password: cleanPass,
+          options: {
+            data: {
+              full_name: cleanName,
+              name: cleanName,
+              phone: cleanPhone,
+              contact_no: cleanPhone,
+              gmail: gmailVal,
+              role: rawRoleUpper,
+              status: 'ACTIVE',
+            },
+          },
+        });
+
+        if (signUpErr) {
+          const msg = signUpErr.message || 'Account creation failed.';
+          if (msg.toLowerCase().includes('signups not allowed')) {
+            return {
+              success: false,
+              error:
+                'New signups are disabled on Supabase and SUPABASE_SERVICE_ROLE_KEY is missing in .env. Add SUPABASE_SERVICE_ROLE_KEY to .env (or enable Email Signups in Supabase Auth settings).',
+            };
+          }
+          return { success: false, error: msg };
+        }
+
+        if (signUpData?.user && signUpData?.session) {
+          await syncProfileRow(signUpData.user.id);
+          const profile = await loadUserProfileFromDatabase(signUpData.user, usersRef.current);
+          setPendingUser(profile);
+          setPendingFactorId(null);
+          setAuthStage('mfa-enroll');
+          setCurrentUser(null);
+          refreshUsers().catch(() => {});
+          return { success: true };
+        }
+
+        if (signUpData?.user && !signUpData?.session) {
+          return {
+            success: false,
+            error:
+              'Account created! Please confirm your email link first (or add SUPABASE_SERVICE_ROLE_KEY to .env / turn off "Confirm email" in Supabase Auth) before scanning the Authenticator QR code.',
+          };
+        }
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Failed to register clinician account.' };
+      }
+    }
+
+    return { success: false, error: 'Unable to create account right now. Please try again.' };
+  };
+
   const confirmTwoFactorLogin = async () => {
     try {
       const { data: userData } = await supabase.auth.getUser();
@@ -2178,6 +2350,7 @@ const INITIAL_GLAUCOMA: GlaucomaScreeningRecord[] = [];
         pendingFactorId,
         users,
         loginWithCredentials,
+        registerAccount,
         confirmTwoFactorLogin,
         cancelTwoFactor,
         switchToTwoFactorChallenge,
