@@ -45,8 +45,12 @@ export const DashboardSpecialist: React.FC<DashboardSpecialistProps> = ({
     setActivePage,
     setActiveScreeningForModal,
     setIsAddPatientModalOpen,
+    openReport,
+    openCataractReportDetail,
+    openGlaucomaReportDetail,
     t,
   } = useApp();
+  const [pipelineFilter, setPipelineFilter] = useState<'all' | 'dr' | 'cataract' | 'glaucoma'>('all');
 
   const [currentGreeting, setCurrentGreeting] = React.useState<string>(() => {
     const hour = new Date().getHours();
@@ -114,16 +118,84 @@ export const DashboardSpecialist: React.FC<DashboardSpecialistProps> = ({
   const todaysPatientsCount = patients.filter(
     (p) => p.lastScreeningDate === todayStr || p.createdAt?.startsWith(new Date().toISOString().slice(0, 10))
   ).length;
-  const todaysScreeningsCount = screenings.filter((s) => s.date === todayStr).length;
+  const todaysScreeningsCount =
+    screenings.filter((s) => s.date === todayStr).length +
+    (cataractScreenings || []).filter((s) => s.date === todayStr).length +
+    (glaucomaScreenings || []).filter((s) => s.date === todayStr).length;
 
   const drCount = screenings.filter((s) => !s.condition || s.condition === 'dr' || s.drSeverity).length;
   const cataractCount = cataractScreenings?.length || 0;
   const glaucomaCount = glaucomaScreenings?.length || 0;
   const totalCombinedScreenings = drCount + cataractCount + glaucomaCount;
 
-  const drPct = totalCombinedScreenings > 0 ? Math.round((drCount / totalCombinedScreenings) * 100) : 45;
-  const cataractPct = totalCombinedScreenings > 0 ? Math.round((cataractCount / totalCombinedScreenings) * 100) : 30;
-  const glaucomaPct = totalCombinedScreenings > 0 ? 100 - drPct - cataractPct : 25;
+  const drPct = totalCombinedScreenings > 0 ? Math.round((drCount / totalCombinedScreenings) * 100) : 0;
+  const cataractPct = totalCombinedScreenings > 0 ? Math.round((cataractCount / totalCombinedScreenings) * 100) : 0;
+  const glaucomaPct = totalCombinedScreenings > 0 ? Math.max(0, 100 - drPct - cataractPct) : 0;
+
+  type CombinedScreeningItem = {
+    id: string;
+    patientId: string;
+    patientName: string;
+    pipeline: 'dr' | 'cataract' | 'glaucoma';
+    pipelineLabel: string;
+    date: string;
+    timestamp: number;
+    resultBadge: string;
+    confidenceDisplay: string;
+    statusDisplay: string;
+  };
+
+  const allCombinedScreenings: CombinedScreeningItem[] = [
+    ...screenings.map((s) => ({
+      id: s.id,
+      patientId: s.patientId,
+      patientName: s.patientName,
+      pipeline: 'dr' as const,
+      pipelineLabel: 'DR',
+      date: s.date,
+      timestamp: s.timestamp || 0,
+      resultBadge: s.drSeverity || 'No DR',
+      confidenceDisplay: `${Math.round(s.confidence || 0)}%`,
+      statusDisplay: s.status === 'Reviewed' ? 'Reviewed' : s.status === 'Referred' ? 'Referred' : 'Completed',
+    })),
+    ...(cataractScreenings || []).map((c) => {
+      const catProb =
+        typeof c.cataractProbability === 'number'
+          ? c.cataractProbability
+          : typeof (c as any).probability === 'number'
+          ? (c as any).probability
+          : 0;
+      return {
+        id: c.id,
+        patientId: c.patientId,
+        patientName: c.patientName,
+        pipeline: 'cataract' as const,
+        pipelineLabel: 'Cataract',
+        date: c.date,
+        timestamp: c.timestamp || 0,
+        resultBadge: c.cataractPrediction === 'CATARACT' ? 'Suspected Cataract' : 'Normal',
+        confidenceDisplay: `${(catProb * 100).toFixed(1)}%`,
+        statusDisplay: c.overallStatus || 'Completed',
+      };
+    }),
+    ...(glaucomaScreenings || []).map((g) => ({
+      id: g.id,
+      patientId: g.patientId,
+      patientName: g.patientName,
+      pipeline: 'glaucoma' as const,
+      pipelineLabel: 'Glaucoma',
+      date: g.date,
+      timestamp: g.timestamp || 0,
+      resultBadge: g.glaucomaPrediction === 'GLAUCOMA_SUSPECT' ? 'Glaucoma Suspect' : 'Normal',
+      confidenceDisplay: `vCDR ${(g.verticalCDR || 0).toFixed(2)}`,
+      statusDisplay: g.overallStatus || 'Completed',
+    })),
+  ].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+  const filteredScreenings =
+    pipelineFilter === 'all'
+      ? allCombinedScreenings
+      : allCombinedScreenings.filter((item) => item.pipeline === pipelineFilter);
 
   const handleReviewClick = (caseItem: ScreeningRecord) => {
     setActiveScreeningForModal(caseItem);
@@ -250,27 +322,7 @@ export const DashboardSpecialist: React.FC<DashboardSpecialistProps> = ({
           </div>
         </div>
 
-        {/* Card 2: TODAY'S PATIENTS */}
-        <div className="v16-stat-card group">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-              TODAY'S PATIENTS
-            </span>
-            <div className="flex items-center justify-center w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600">
-              <Calendar className="w-4.5 h-4.5" />
-            </div>
-          </div>
-          <div className="mt-3">
-            <div className="text-3xl font-black text-[#0F172A] tracking-tight leading-none">
-              {todaysPatientsCount}
-            </div>
-            <div className="flex items-center gap-1.5 text-xs text-slate-400 font-medium mt-1.5">
-              <span>Scheduled Clinic / Camp</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Card 3: TODAY'S SCREENINGS */}
+        {/* Card 2: TOTAL SCREENINGS */}
         <div
           role="button"
           tabIndex={0}
@@ -279,7 +331,7 @@ export const DashboardSpecialist: React.FC<DashboardSpecialistProps> = ({
         >
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-slate-400 group-hover:text-sky-600 uppercase tracking-wider transition-colors">
-              TODAY'S SCREENINGS
+              TOTAL SCREENINGS
             </span>
             <div className="flex items-center justify-center w-9 h-9 rounded-xl bg-sky-50 text-[#0284C7] group-hover:bg-sky-100 transition-colors">
               <Activity className="w-4.5 h-4.5" />
@@ -287,10 +339,35 @@ export const DashboardSpecialist: React.FC<DashboardSpecialistProps> = ({
           </div>
           <div className="mt-3">
             <div className="text-3xl font-black text-[#0F172A] tracking-tight leading-none">
-              {todaysScreeningsCount}
+              {totalCombinedScreenings}
             </div>
             <div className="flex items-center gap-1.5 text-xs text-slate-400 font-medium mt-1.5">
-              <span>Optical AI Captures</span>
+              <span>{todaysScreeningsCount} Today ({todaysPatientsCount} patients)</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Card 3: COMPLETED REPORTS */}
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setActivePage('reports-card')}
+          className="v16-stat-card cursor-pointer group"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-slate-400 group-hover:text-emerald-600 uppercase tracking-wider transition-colors">
+              COMPLETED REPORTS
+            </span>
+            <div className="flex items-center justify-center w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 group-hover:bg-emerald-100 transition-colors">
+              <FileCheck className="w-4.5 h-4.5" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className="text-3xl font-black text-[#0F172A] tracking-tight leading-none">
+              {totalReports}
+            </div>
+            <div className="flex items-center gap-1.5 text-xs text-slate-400 font-medium mt-1.5">
+              <span>Signed Diagnostic Reports</span>
             </div>
           </div>
         </div>
@@ -338,42 +415,54 @@ export const DashboardSpecialist: React.FC<DashboardSpecialistProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Left Column (8 cols): Cases Awaiting Review + Clinical Activity */}
         <div className="lg:col-span-8 space-y-5">
-          {/* Cases Awaiting Review Card */}
+          {/* Recent Screened Patients & Activity Card */}
           <div className="bg-white rounded-2xl border border-slate-200/85 shadow-[0_1px_3px_0_rgba(15,23,42,0.03)] overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
-              <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-slate-100">
+              <div>
                 <h2 className="text-base font-extrabold text-[#0F172A] tracking-tight">
-                  {t.casesAwaitingReview}
+                  Recent Clinical Screenings
                 </h2>
-                {casesAwaitingReview.length > 0 && (
-                  <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
-                    {casesAwaitingReview.length} {t.actionNeeded}
-                  </span>
-                )}
+                <p className="text-xs text-slate-400 font-medium">
+                  Screened patients and AI diagnostic outputs across your workspace
+                </p>
               </div>
-              {casesAwaitingReview.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setActivePage('cases-reviews')}
-                  className="text-xs font-bold text-[#0284C7] hover:text-sky-800 transition-colors cursor-pointer"
-                >
-                  Review All ({casesAwaitingReview.length})
-                </button>
-              )}
+              <div className="flex items-center gap-1.5 bg-slate-50 p-1 rounded-xl border border-slate-200/70">
+                {(['all', 'dr', 'cataract', 'glaucoma'] as const).map((filter) => (
+                  <button
+                    key={filter}
+                    type="button"
+                    onClick={() => setPipelineFilter(filter)}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer uppercase ${
+                      pipelineFilter === filter
+                        ? 'bg-white text-[#0284C7] shadow-2xs border border-slate-200/80'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    {filter === 'all' ? 'All' : filter.toUpperCase()}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {/* Empty state when 0 cases exist */}
-            {casesAwaitingReview.length === 0 ? (
+            {filteredScreenings.length === 0 ? (
               <div className="py-12 px-4 text-center">
-                <div className="flex items-center justify-center w-12 h-12 mx-auto mb-3 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-100 shadow-2xs">
-                  <CheckCircle2 className="w-6 h-6" />
+                <div className="flex items-center justify-center w-12 h-12 mx-auto mb-3 rounded-2xl bg-sky-50 text-[#0284C7] border border-sky-100 shadow-2xs">
+                  <Eye className="w-6 h-6" />
                 </div>
                 <h3 className="text-sm font-bold text-slate-800">
-                  {t.noCasesAwaitingReview}
+                  No screenings recorded yet
                 </h3>
-                <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
-                  {t.noCasesDesc}
+                <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1 mb-4">
+                  Add a patient or launch a Diabetic Retinopathy, Cataract, or Glaucoma screening to see results here.
                 </p>
+                <button
+                  type="button"
+                  onClick={() => setActivePage('new-screening')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#0284C7] hover:bg-sky-700 rounded-xl shadow-xs transition-colors cursor-pointer"
+                >
+                  <PlusCircle className="w-3.5 h-3.5" />
+                  <span>Start New Screening</span>
+                </button>
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -382,39 +471,68 @@ export const DashboardSpecialist: React.FC<DashboardSpecialistProps> = ({
                     <tr>
                       <th className="px-5 py-3">{t.patientId}</th>
                       <th className="px-4 py-3">{t.fullName}</th>
+                      <th className="px-4 py-3">Condition</th>
                       <th className="px-4 py-3">{t.date}</th>
-                      <th className="px-4 py-3">{t.selectEye}</th>
                       <th className="px-4 py-3">{t.result}</th>
                       <th className="px-4 py-3">{t.confidence}</th>
                       <th className="px-5 py-3 text-right">{t.action}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-slate-700">
-                    {casesAwaitingReview.map((item) => (
+                    {filteredScreenings.slice(0, 7).map((item) => (
                       <tr key={item.id} className="hover:bg-slate-50/80 transition-colors">
-                        <td className="px-5 py-3 font-bold text-slate-900 font-mono">{item.patientId}</td>
-                        <td className="px-4 py-3 font-semibold text-slate-800">{item.patientName}</td>
-                        <td className="px-4 py-3 text-slate-500">{item.date}</td>
-                        <td className="px-4 py-3 font-medium">{item.eye}</td>
+                        <td className="px-5 py-3 font-bold text-slate-900 font-mono">
+                          {item.patientId}
+                        </td>
+                        <td className="px-4 py-3 font-semibold text-slate-900">
+                          {item.patientName}
+                        </td>
                         <td className="px-4 py-3">
-                          <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-bold border ${
-                            item.drSeverity === 'Severe' || item.drSeverity === 'PDR'
-                              ? 'bg-rose-50 text-rose-700 border-rose-200'
-                              : item.drSeverity === 'Moderate'
-                              ? 'bg-amber-50 text-amber-700 border-amber-200'
-                              : 'bg-sky-50 text-sky-700 border-sky-200'
-                          }`}>
-                            {item.drSeverity}
+                          <span
+                            className={`inline-flex px-2 py-0.5 rounded-md text-[11px] font-extrabold uppercase border ${
+                              item.pipeline === 'glaucoma'
+                                ? 'bg-teal-50 text-teal-700 border-teal-200'
+                                : item.pipeline === 'cataract'
+                                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                : 'bg-sky-50 text-sky-700 border-sky-200'
+                            }`}
+                          >
+                            {item.pipelineLabel}
                           </span>
                         </td>
-                        <td className="px-4 py-3 font-bold text-slate-900 font-mono">{item.confidence}%</td>
+                        <td className="px-4 py-3 text-slate-500 whitespace-nowrap">{item.date}</td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold border ${
+                              item.resultBadge.toLowerCase().includes('no dr') ||
+                              item.resultBadge.toLowerCase().includes('normal')
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : item.resultBadge.toLowerCase().includes('mild')
+                                ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                : item.resultBadge.toLowerCase().includes('moderate') ||
+                                  item.resultBadge.toLowerCase().includes('suspect') ||
+                                  item.resultBadge.toLowerCase().includes('cataract')
+                                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                : 'bg-rose-50 text-rose-700 border-rose-200'
+                            }`}
+                          >
+                            {item.resultBadge}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 font-bold text-slate-900 font-mono">
+                          {item.confidenceDisplay}
+                        </td>
                         <td className="px-5 py-3 text-right">
                           <button
                             type="button"
-                            onClick={() => handleReviewClick(item)}
+                            onClick={() => {
+                              if (item.pipeline === 'cataract') openCataractReportDetail(item.id);
+                              else if (item.pipeline === 'glaucoma') openGlaucomaReportDetail(item.id);
+                              else openReport(item.id);
+                            }}
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-[#0284C7] hover:bg-sky-700 rounded-lg transition-colors shadow-2xs cursor-pointer"
                           >
-                            <span>{t.reviewCase}</span>
+                            <span>View Report</span>
                             <ArrowRight className="w-3 h-3" />
                           </button>
                         </td>
@@ -425,6 +543,77 @@ export const DashboardSpecialist: React.FC<DashboardSpecialistProps> = ({
               </div>
             )}
           </div>
+
+          {/* Cases Awaiting Review Card (shown when referrals are pending) */}
+          {casesAwaitingReview.length > 0 && (
+          <div className="bg-white rounded-2xl border border-slate-200/85 shadow-[0_1px_3px_0_rgba(15,23,42,0.03)] overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-base font-extrabold text-[#0F172A] tracking-tight">
+                  {t.casesAwaitingReview}
+                </h2>
+                <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                  {casesAwaitingReview.length} {t.actionNeeded}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActivePage('cases-reviews')}
+                className="text-xs font-bold text-[#0284C7] hover:text-sky-800 transition-colors cursor-pointer"
+              >
+                Review All ({casesAwaitingReview.length})
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs sm:text-[13px]">
+                <thead className="bg-slate-50/70 text-[11px] font-bold text-slate-400 border-b border-slate-100 uppercase tracking-wider">
+                  <tr>
+                    <th className="px-5 py-3">{t.patientId}</th>
+                    <th className="px-4 py-3">{t.fullName}</th>
+                    <th className="px-4 py-3">{t.date}</th>
+                    <th className="px-4 py-3">{t.selectEye}</th>
+                    <th className="px-4 py-3">{t.result}</th>
+                    <th className="px-4 py-3">{t.confidence}</th>
+                    <th className="px-5 py-3 text-right">{t.action}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {casesAwaitingReview.map((item) => (
+                    <tr key={item.id} className="hover:bg-slate-50/80 transition-colors">
+                      <td className="px-5 py-3 font-bold text-slate-900 font-mono">{item.patientId}</td>
+                      <td className="px-4 py-3 font-semibold text-slate-800">{item.patientName}</td>
+                      <td className="px-4 py-3 text-slate-500">{item.date}</td>
+                      <td className="px-4 py-3 font-medium">{item.eye}</td>
+                      <td className="px-4 py-3">
+                        <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-bold border ${
+                          item.drSeverity === 'Severe' || item.drSeverity === 'PDR'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : item.drSeverity === 'Moderate'
+                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                            : 'bg-sky-50 text-sky-700 border-sky-200'
+                        }`}>
+                          {item.drSeverity}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 font-bold text-slate-900 font-mono">{item.confidence}%</td>
+                      <td className="px-5 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleReviewClick(item)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-[#0284C7] hover:bg-sky-700 rounded-lg transition-colors shadow-2xs cursor-pointer"
+                        >
+                          <span>{t.reviewCase}</span>
+                          <ArrowRight className="w-3 h-3" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          )}
 
           {/* Clinical Activity & Disease Distribution Card */}
           <div className="bg-white rounded-2xl border border-slate-200/85 p-5 shadow-[0_1px_3px_0_rgba(15,23,42,0.03)] space-y-4">

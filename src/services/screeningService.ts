@@ -56,7 +56,7 @@ function formatSupabaseSessionRecord(s: any) {
     return {
       id: s.id,
       session_id: s.id,
-      patientId: pat.patient_id || pat.id || s.patient_id,
+      patientId: String(pat.patient_id || pat.id || s.patient_id || '').replace(/::[0-9a-f]{8}$/i, ''),
       patientDbId: pat.id || s.patient_id,
       patientName: pat.name || 'Patient information unavailable',
       patientAge: pat.age || 50,
@@ -124,11 +124,13 @@ export async function fetchScreenings(type?: string): Promise<any[]> {
   try {
     const url = type ? `/api/screenings?type=${encodeURIComponent(type)}` : '/api/screenings';
     let headers: Record<string, string> = {};
+    let currentUserId: string | null = null;
 
     if (isSupabaseConfigured()) {
       try {
         const { data: sessionData } = await supabase.auth.getSession();
         const token = sessionData?.session?.access_token;
+        currentUserId = sessionData?.session?.user?.id || null;
         if (token) {
           headers['Authorization'] = `Bearer ${token}`;
         }
@@ -137,21 +139,28 @@ export async function fetchScreenings(type?: string): Promise<any[]> {
       }
     }
 
+    if (isSupabaseConfigured() && !currentUserId) {
+      return [];
+    }
+
+    let apiSucceeded = false;
     try {
       const response = await fetch(url, { headers });
       if (response.ok) {
         const data = await response.json();
         list = (data.screenings || []) as any[];
+        apiSucceeded = true;
       }
     } catch (fetchErr) {
       console.warn('[screeningService] /api/screenings unreachable, trying direct Supabase query:', fetchErr);
     }
 
-    // Direct Supabase fallback if API returned empty or failed (mirrors patientService.ts)
-    if (list.length === 0 && isSupabaseConfigured()) {
+    // Direct Supabase fallback ONLY when the backend API failed/was unreachable
+    if (!apiSucceeded && isSupabaseConfigured() && currentUserId) {
       let query = supabase
         .from('screening_sessions')
         .select('*, patients(*), screening_results(*), screening_artifacts(*)')
+        .eq('doctor_id', currentUserId)
         .order('created_at', { ascending: false });
 
       if (type) {

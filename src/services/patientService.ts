@@ -180,19 +180,21 @@ export async function createPatientRecord(
     // Direct fallback on exception
     if (isSupabaseConfigured()) {
       try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const userId = sessionData?.session?.user?.id;
+        const baseFallback = {
+          patient_id: patient.id || `PX-${Date.now().toString().slice(-4)}`,
+          name: patient.fullName,
+          age: patient.age || 45,
+          gender: patient.gender || 'Male',
+          phone: patient.phoneNumber || '',
+          diabetes_duration: patient.diabetesDurationYears || 0,
+          known_dr: patient.knownDR === 'Yes',
+        };
+        const rowWithCreator = userId ? { ...baseFallback, created_by: userId } : baseFallback;
         const { data: fallbackData } = await supabase
           .from('patients')
-          .insert([
-            {
-              patient_id: patient.id || `PX-${Date.now().toString().slice(-4)}`,
-              name: patient.fullName,
-              age: patient.age || 45,
-              gender: patient.gender || 'Male',
-              phone: patient.phoneNumber || '',
-              diabetes_duration: patient.diabetesDurationYears || 0,
-              known_dr: patient.knownDR === 'Yes',
-            },
-          ])
+          .insert([rowWithCreator])
           .select()
           .single();
         if (fallbackData) return { success: true, data: fallbackData };
@@ -206,16 +208,18 @@ export async function createPatientRecord(
 }
 
 /**
- * Fetches all registered patients from the Supabase database.
+ * Fetches registered patients scoped to the currently authenticated user.
  */
 export async function fetchPatientRecords(): Promise<Patient[]> {
   try {
     const customHeaders: Record<string, string> = {};
+    let currentUserId: string | null = null;
 
     if (isSupabaseConfigured()) {
       try {
         const { data: sessionData } = await supabase.auth.getSession();
         const token = sessionData?.session?.access_token;
+        currentUserId = sessionData?.session?.user?.id || null;
         if (token) {
           customHeaders['Authorization'] = `Bearer ${token}`;
         }
@@ -224,7 +228,12 @@ export async function fetchPatientRecords(): Promise<Patient[]> {
       }
     }
 
+    if (isSupabaseConfigured() && !currentUserId) {
+      return [];
+    }
+
     let list: any[] = [];
+    let apiSucceeded = false;
     try {
       const response = await fetch('/api/patients', {
         headers: customHeaders,
@@ -233,16 +242,18 @@ export async function fetchPatientRecords(): Promise<Patient[]> {
       if (response.ok) {
         const data = await response.json();
         list = data.patients || [];
+        apiSucceeded = true;
       }
     } catch (fetchErr) {
       console.warn('[patientService] /api/patients unreachable, trying direct Supabase query:', fetchErr);
     }
 
-    // Direct Supabase fallback if API returned empty or failed
-    if (list.length === 0 && isSupabaseConfigured()) {
+    // Direct Supabase fallback ONLY when the backend API failed/was unreachable
+    if (!apiSucceeded && isSupabaseConfigured() && currentUserId) {
       const { data: directPatients, error: directErr } = await supabase
         .from('patients')
         .select('*')
+        .eq('created_by', currentUserId)
         .order('created_at', { ascending: false });
 
       if (!directErr && directPatients) {
@@ -251,7 +262,7 @@ export async function fetchPatientRecords(): Promise<Patient[]> {
     }
 
     return list.map((p: any) => ({
-      id: p.patient_id || p.id,
+      id: String(p.patient_id || p.id || '').replace(/::[0-9a-f]{8}$/i, ''),
       dbId: p.id,
       fullName: p.name || 'Patient information unavailable',
       age: p.age || 50,

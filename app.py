@@ -94,25 +94,46 @@ def get_supabase_headers(req=None):
         }
     return None
 
+_AUTH_USER_CACHE = {}
+_AUTH_USER_CACHE_LOCK = threading.Lock()
+
+def resolve_authenticated_user_id(req=None):
+    token = _extract_bearer_token(req)
+    if not token or not SUPABASE_URL or not (SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY):
+        return None
+    now = time.time()
+    with _AUTH_USER_CACHE_LOCK:
+        cached = _AUTH_USER_CACHE.get(token)
+        if cached and cached[1] > now:
+            return cached[0]
+    try:
+        u_resp = requests.get(
+            f"{SUPABASE_URL}/auth/v1/user",
+            headers={
+                "apikey": SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY,
+                "Authorization": f"Bearer {token}",
+            },
+            timeout=4,
+        )
+        if u_resp.status_code == 200:
+            uid = (u_resp.json() or {}).get("id")
+            if uid:
+                with _AUTH_USER_CACHE_LOCK:
+                    if len(_AUTH_USER_CACHE) > 256:
+                        _AUTH_USER_CACHE.clear()
+                    _AUTH_USER_CACHE[token] = (uid, now + 60.0)
+                return uid
+    except Exception:
+        pass
+    return None
+
 def resolve_doctor_id(req):
+    auth_uid = resolve_authenticated_user_id(req)
+    if auth_uid:
+        return auth_uid
     doc_id = (req.form.get("doctorId") or req.args.get("doctorId") or "").strip()
     if doc_id and re.match(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', doc_id, re.I):
         return doc_id
-    token = _extract_bearer_token(req)
-    if SUPABASE_URL and token and (SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY):
-        try:
-            u_resp = requests.get(
-                f"{SUPABASE_URL}/auth/v1/user",
-                headers={
-                    "apikey": SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY,
-                    "Authorization": f"Bearer {token}",
-                },
-                timeout=3,
-            )
-            if u_resp.status_code == 200 and u_resp.json().get("id"):
-                return u_resp.json()["id"]
-        except Exception:
-            pass
     headers = get_supabase_headers(req)
     if headers and SUPABASE_URL:
         try:
@@ -123,12 +144,101 @@ def resolve_doctor_id(req):
             pass
     return "7475e1f4-b285-4d5e-a375-867069e5e848"
 
+def format_public_patient_id(raw_pid, owner_id=None):
+    """Strip per-user DB namespace suffix (e.g. '1::1bbc7567' -> '1') for clean per-dashboard IDs."""
+    pid_str = str(raw_pid or "").strip()
+    if not pid_str:
+        return ""
+    if "::" in pid_str:
+        base, suffix = pid_str.rsplit("::", 1)
+        if re.match(r"^[0-9a-f]{8}$", suffix, re.I) or (owner_id and suffix == str(owner_id)[:8]):
+            return base
+    return pid_str
+
+def make_scoped_patient_id(local_pid, owner_id):
+    clean = format_public_patient_id(local_pid, owner_id)
+    if not clean or not owner_id:
+        return clean
+    return f"{clean}::{str(owner_id)[:8]}"
+
+def format_patient_record_for_client(pat_row):
+    if not isinstance(pat_row, dict):
+        return pat_row
+    out = dict(pat_row)
+    out["patient_id"] = format_public_patient_id(out.get("patient_id"), out.get("created_by"))
+    return out
+
+def _next_available_patient_code(headers, requested_code, creator_id=None):
+    """Allocate the next free per-user numeric ID and return a globally unique scoped patient_id."""
+    clean_req = format_public_patient_id(requested_code, creator_id) or "1"
+    try:
+        q = f"{SUPABASE_URL}/rest/v1/patients?created_by=eq.{creator_id}&select=patient_id" if creator_id else f"{SUPABASE_URL}/rest/v1/patients?select=patient_id"
+        resp = requests.get(q, headers=headers, timeout=4)
+        user_codes = [format_public_patient_id(r.get("patient_id"), creator_id) for r in (resp.json() or [])] if resp.status_code == 200 else []
+    except Exception:
+        user_codes = []
+    if str(clean_req).isdigit():
+        next_num = max([int(c) for c in user_codes if c.isdigit()] + [0]) + 1
+        return make_scoped_patient_id(str(next_num), creator_id) if creator_id else str(next_num)
+    return make_scoped_patient_id(f"{clean_req}-{int(time.time() * 1000) % 10000}", creator_id)
+
+def _normalize_phone_digits(phone):
+    digits = re.sub(r"\D", "", str(phone or ""))
+    if len(digits) == 12 and digits.startswith("91"):
+        return digits[2:]
+    if len(digits) == 11 and digits.startswith("0"):
+        return digits[1:]
+    return digits
+
+def resolve_patient_for_doctor(headers, doctor_id, patient_code=None, patient_name=None, patient_phone=None):
+    """Find an existing patient owned by doctor_id by raw/scoped patient_id or normalized (name, phone)."""
+    if not headers or not SUPABASE_URL:
+        return None
+    clean_code = format_public_patient_id(patient_code, doctor_id)
+    if clean_code:
+        candidates = [clean_code]
+        if doctor_id:
+            scoped = make_scoped_patient_id(clean_code, doctor_id)
+            if scoped != clean_code:
+                candidates.append(scoped)
+        for cand in candidates:
+            q_url = f"{SUPABASE_URL}/rest/v1/patients?patient_id=eq.{cand}"
+            if doctor_id:
+                q_url += f"&created_by=eq.{doctor_id}"
+            try:
+                r = requests.get(q_url + "&limit=1", headers=headers, timeout=4)
+                if r.status_code == 200 and r.json():
+                    return r.json()[0]
+            except Exception:
+                pass
+    clean_name = re.sub(r"\s+", " ", str(patient_name or "").strip().lower())
+    if clean_name and clean_name not in ("walk-in patient", "patient information unavailable"):
+        try:
+            list_url = f"{SUPABASE_URL}/rest/v1/patients?select=*&order=created_at.desc"
+            if doctor_id:
+                list_url = f"{SUPABASE_URL}/rest/v1/patients?created_by=eq.{doctor_id}&select=*&order=created_at.desc"
+            r_all = requests.get(list_url, headers=headers, timeout=4)
+            if r_all.status_code == 200:
+                target_phone = _normalize_phone_digits(patient_phone)
+                for row in (r_all.json() or []):
+                    row_name = re.sub(r"\s+", " ", str(row.get("name") or "").strip().lower())
+                    if row_name != clean_name:
+                        continue
+                    row_phone = _normalize_phone_digits(row.get("phone"))
+                    if not target_phone or not row_phone or row_phone == target_phone:
+                        return row
+        except Exception:
+            pass
+    return None
+
 def supabase_insert_patient(headers, payload, req=None):
-    """Insert a patient row into public.patients, attaching created_by when available and retrying without it on schema/FK mismatch."""
+    """Insert a patient row into public.patients, keeping clean per-user IDs (1, 2, 3...) via user-scoped storage key on global UNIQUE collision."""
     insert_payload = dict(payload)
-    if req is not None and "created_by" not in insert_payload:
-        creator_id = resolve_doctor_id(req)
-        if creator_id and creator_id != "7475e1f4-b285-4d5e-a375-867069e5e848":
+    creator_id = insert_payload.get("created_by")
+    if req is not None and not creator_id:
+        resolved = resolve_authenticated_user_id(req) or resolve_doctor_id(req)
+        if resolved and resolved != "7475e1f4-b285-4d5e-a375-867069e5e848":
+            creator_id = resolved
             insert_payload["created_by"] = creator_id
 
     post_resp = requests.post(
@@ -137,10 +247,41 @@ def supabase_insert_patient(headers, payload, req=None):
         json=insert_payload,
         timeout=5,
     )
+    if post_resp.status_code == 409 or "23505" in (post_resp.text or "") or "patients_patient_id_key" in (post_resp.text or ""):
+        req_pid = format_public_patient_id(insert_payload.get("patient_id"), creator_id) or "1"
+        if creator_id:
+            existing_own = resolve_patient_for_doctor(headers, creator_id, req_pid, insert_payload.get("name"), insert_payload.get("phone"))
+            if existing_own:
+                return existing_own, None
+            scoped_code = make_scoped_patient_id(req_pid, creator_id)
+            insert_payload["patient_id"] = scoped_code
+            post_resp = requests.post(
+                f"{SUPABASE_URL}/rest/v1/patients",
+                headers={**headers, "Prefer": "return=representation"},
+                json=insert_payload,
+                timeout=5,
+            )
+            if post_resp.status_code == 409 or "23505" in (post_resp.text or "") or "patients_patient_id_key" in (post_resp.text or ""):
+                insert_payload["patient_id"] = _next_available_patient_code(headers, req_pid, creator_id)
+                post_resp = requests.post(
+                    f"{SUPABASE_URL}/rest/v1/patients",
+                    headers={**headers, "Prefer": "return=representation"},
+                    json=insert_payload,
+                    timeout=5,
+                )
+        else:
+            insert_payload["patient_id"] = _next_available_patient_code(headers, req_pid, None)
+            post_resp = requests.post(
+                f"{SUPABASE_URL}/rest/v1/patients",
+                headers={**headers, "Prefer": "return=representation"},
+                json=insert_payload,
+                timeout=5,
+            )
     if post_resp.status_code not in [200, 201] and "created_by" in insert_payload:
         err_txt = post_resp.text or ""
         if "created_by" in err_txt or "23503" in err_txt or "PGRST204" in err_txt:
             retry_payload = dict(payload)
+            retry_payload["patient_id"] = insert_payload.get("patient_id", payload.get("patient_id"))
             post_resp = requests.post(
                 f"{SUPABASE_URL}/rest/v1/patients",
                 headers={**headers, "Prefer": "return=representation"},
@@ -962,12 +1103,10 @@ def analyze_endpoint():
     session_id = screening_id
 
     headers = get_supabase_headers()
+    doctor_id = resolve_doctor_id(request)
     if headers and SUPABASE_URL:
         try:
-            if patient_code:
-                pat_resp = requests.get(f"{SUPABASE_URL}/rest/v1/patients?patient_id=eq.{patient_code}", headers=headers, timeout=4)
-                if pat_resp.status_code == 200 and pat_resp.json():
-                    patient_row = pat_resp.json()[0]
+            patient_row = resolve_patient_for_doctor(headers, doctor_id, patient_code, patient_name, patient_phone)
 
             if not patient_row:
                 p_payload = {
@@ -1115,6 +1254,8 @@ def analyze_endpoint():
         dr_rec = {
             "id": rec_id,
             "session_id": rec_id,
+            "doctorId": doctor_id if "doctor_id" in locals() else resolve_doctor_id(request),
+            "doctor_id": doctor_id if "doctor_id" in locals() else resolve_doctor_id(request),
             "patientId": resolved_pid,
             "patientDbId": patient_db_id,
             "patientName": resolved_name,
@@ -1260,14 +1401,11 @@ def cataract_analyze_endpoint():
 
         # Persist to Supabase database & storage
         headers = get_supabase_headers()
+        doctor_id = resolve_doctor_id(request)
         if headers and SUPABASE_URL:
             try:
-                # 1. Resolve patient row
-                patient_row = None
-                if patient_code:
-                    pat_resp = requests.get(f"{SUPABASE_URL}/rest/v1/patients?patient_id=eq.{patient_code}", headers=headers, timeout=4)
-                    if pat_resp.status_code == 200 and pat_resp.json():
-                        patient_row = pat_resp.json()[0]
+                # 1. Resolve patient row scoped to current doctor (by code or name+phone)
+                patient_row = resolve_patient_for_doctor(headers, doctor_id, patient_code, patient_name, patient_phone)
 
                 if not patient_row:
                     p_payload = {
@@ -1408,7 +1546,9 @@ def cataract_analyze_endpoint():
             cat_rec = {
                 "id": rec_id,
                 "session_id": rec_id,
-                "patientId": patient_code or (patient_row.get("patient_id") if patient_row else (patient_row.get("id") if patient_row else f"PX-{int(time.time()*1000) % 10000}")),
+                "doctorId": doctor_id if "doctor_id" in locals() else resolve_doctor_id(request),
+                "doctor_id": doctor_id if "doctor_id" in locals() else resolve_doctor_id(request),
+                "patientId": format_public_patient_id(patient_code or (patient_row.get("patient_id") if patient_row else (patient_row.get("id") if patient_row else f"PX-{int(time.time()*1000) % 10000}")), doctor_id if "doctor_id" in locals() else None),
                 "patientDbId": patient_db_id,
                 "patientName": patient_name or (patient_row.get("name") if patient_row else "Patient information unavailable"),
                 "patientAge": resolved_age,
@@ -1586,13 +1726,11 @@ def glaucoma_analyze_endpoint():
         patient_db_id = None
         session_id = screening_id
 
+        doctor_id = resolve_doctor_id(request)
         if headers and SUPABASE_URL:
             try:
-                # 1. Resolve patient row
-                if patient_code:
-                    pat_resp = requests.get(f"{SUPABASE_URL}/rest/v1/patients?patient_id=eq.{patient_code}", headers=headers, timeout=4)
-                    if pat_resp.status_code == 200 and pat_resp.json():
-                        patient_row = pat_resp.json()[0]
+                # 1. Resolve patient row scoped to current doctor (by code or name+phone)
+                patient_row = resolve_patient_for_doctor(headers, doctor_id, patient_code, patient_name, patient_phone)
 
                 if not patient_row:
                     p_payload = {
@@ -1738,7 +1876,9 @@ def glaucoma_analyze_endpoint():
             glc_rec = {
                 "id": rec_id,
                 "session_id": rec_id,
-                "patientId": patient_code or (patient_row.get("patient_id") if patient_row else "1"),
+                "doctorId": doctor_id,
+                "doctor_id": doctor_id,
+                "patientId": format_public_patient_id(patient_code or (patient_row.get("patient_id") if patient_row else "1"), doctor_id),
                 "patientDbId": patient_db_id,
                 "patientName": patient_name or (patient_row.get("name") if patient_row else "Patient information unavailable"),
                 "patientAge": int(patient_age or (patient_row.get("age") if patient_row else 55)),
@@ -2254,20 +2394,41 @@ def auth_register_endpoint():
 
 @app.route("/api/patients/<patient_id>", methods=["DELETE"])
 def delete_patient_endpoint(patient_id):
+    user_id = resolve_authenticated_user_id(request)
     headers = get_supabase_headers()
     if headers and SUPABASE_URL:
         try:
-            for table in ["screening_artifacts", "screening_results", "screening_sessions", "screening_evidence", "screening_findings", "specialist_reviews", "referrals", "reports", "screenings", "patients"]:
-                requests.delete(f"{SUPABASE_URL}/rest/v1/{table}?patient_id=eq.{patient_id}", headers=headers, timeout=3)
-                if table == "patients":
-                    requests.delete(f"{SUPABASE_URL}/rest/v1/patients?id=eq.{patient_id}", headers=headers, timeout=3)
+            target_uuids = []
+            if user_id:
+                clean_pid = format_public_patient_id(patient_id, user_id)
+                scoped_pid = make_scoped_patient_id(clean_pid, user_id)
+                q_id = requests.get(f"{SUPABASE_URL}/rest/v1/patients?id=eq.{patient_id}&created_by=eq.{user_id}&select=id,patient_id", headers=headers, timeout=3)
+                q_pid = requests.get(f"{SUPABASE_URL}/rest/v1/patients?patient_id=eq.{clean_pid}&created_by=eq.{user_id}&select=id,patient_id", headers=headers, timeout=3)
+                q_spid = requests.get(f"{SUPABASE_URL}/rest/v1/patients?patient_id=eq.{scoped_pid}&created_by=eq.{user_id}&select=id,patient_id", headers=headers, timeout=3) if scoped_pid != clean_pid else None
+                for qr in ([q_id, q_pid] + ([q_spid] if q_spid else [])):
+                    if qr.status_code == 200:
+                        for row in (qr.json() or []):
+                            if row.get("id") and row["id"] not in target_uuids:
+                                target_uuids.append(row["id"])
+                for p_uuid in target_uuids:
+                    for table in ["screening_artifacts", "screening_results", "screening_sessions", "screening_evidence", "screening_findings", "specialist_reviews", "referrals", "reports", "screenings"]:
+                        requests.delete(f"{SUPABASE_URL}/rest/v1/{table}?patient_id=eq.{p_uuid}", headers=headers, timeout=3)
+                    requests.delete(f"{SUPABASE_URL}/rest/v1/patients?id=eq.{p_uuid}&created_by=eq.{user_id}", headers=headers, timeout=3)
+            else:
+                for table in ["screening_artifacts", "screening_results", "screening_sessions", "screening_evidence", "screening_findings", "specialist_reviews", "referrals", "reports", "screenings", "patients"]:
+                    requests.delete(f"{SUPABASE_URL}/rest/v1/{table}?patient_id=eq.{patient_id}", headers=headers, timeout=3)
+                    if table == "patients":
+                        requests.delete(f"{SUPABASE_URL}/rest/v1/patients?id=eq.{patient_id}", headers=headers, timeout=3)
         except Exception as e:
             print(f"[Delete Patient Warning] {e}")
     try:
         cached = load_screenings_cache()
         filtered = [
             c for c in cached
-            if str(c.get("patientId")) != str(patient_id) and str(c.get("patientDbId")) != str(patient_id)
+            if not (
+                (str(c.get("patientId")) == str(patient_id) or str(c.get("patientDbId")) == str(patient_id))
+                and (not user_id or str(c.get("doctorId") or c.get("doctor_id") or "") == str(user_id))
+            )
         ]
         if len(filtered) != len(cached):
             save_screenings_cache(filtered)
@@ -2277,7 +2438,10 @@ def delete_patient_endpoint(patient_id):
         p_cached = load_patients_cache()
         p_filtered = [
             p for p in p_cached
-            if str(p.get("patient_id")) != str(patient_id) and str(p.get("id")) != str(patient_id)
+            if not (
+                (str(p.get("patient_id")) == str(patient_id) or str(p.get("id")) == str(patient_id))
+                and (not user_id or str(p.get("created_by") or "") == str(user_id))
+            )
         ]
         if len(p_filtered) != len(p_cached):
             save_patients_cache(p_filtered)
@@ -2339,7 +2503,10 @@ def save_patients_cache(records):
             for rec in clean_records:
                 if not isinstance(rec, dict):
                     continue
-                key = str(rec.get("patient_id") or rec.get("id") or "").strip()
+                owner = str(rec.get("created_by") or "").strip()
+                pid = str(rec.get("patient_id") or "").strip()
+                uid_key = str(rec.get("id") or "").strip()
+                key = uid_key or (f"{owner}:{pid}" if pid else "")
                 if key and key in seen:
                     continue
                 if key:
@@ -2362,10 +2529,14 @@ def upsert_patient_cache(record):
         return
     key_pid = str(record.get("patient_id") or "").strip()
     key_id = str(record.get("id") or "").strip()
+    key_owner = str(record.get("created_by") or "").strip()
     existing = load_patients_cache()
     filtered = [
         p for p in existing
-        if not ((key_pid and str(p.get("patient_id")) == key_pid) or (key_id and str(p.get("id")) == key_id))
+        if not (
+            (key_id and str(p.get("id")) == key_id)
+            or (key_pid and str(p.get("patient_id")) == key_pid and str(p.get("created_by") or "").strip() == key_owner)
+        )
     ]
     save_patients_cache([record] + filtered)
 
@@ -2374,22 +2545,26 @@ def upsert_patient_cache(record):
 def get_patients_endpoint():
     if request.method == "OPTIONS":
         return jsonify({"success": True}), 200
+    user_id = resolve_authenticated_user_id(request)
+    if not user_id:
+        return jsonify({"success": True, "patients": [], "data": []})
     headers = get_supabase_headers()
     if headers and SUPABASE_URL:
         try:
             resp = requests.get(
-                f"{SUPABASE_URL}/rest/v1/patients?select=*&order=created_at.desc",
+                f"{SUPABASE_URL}/rest/v1/patients?created_by=eq.{user_id}&select=*&order=created_at.desc",
                 headers=headers,
                 timeout=5
             )
             if resp.status_code == 200:
-                patients_list = resp.json() or []
-                if patients_list or SUPABASE_SERVICE_ROLE_KEY:
-                    save_patients_cache(patients_list)
-                    return jsonify({"success": True, "patients": patients_list, "data": patients_list})
+                patients_list = [format_patient_record_for_client(p) for p in (resp.json() or [])]
+                existing_cache = load_patients_cache()
+                other_users = [p for p in existing_cache if str(p.get("created_by") or "") != str(user_id)]
+                save_patients_cache(patients_list + other_users)
+                return jsonify({"success": True, "patients": patients_list, "data": patients_list})
         except Exception as e:
             print(f"[Get Patients Warning] {e}", flush=True)
-    cached_patients = load_patients_cache()
+    cached_patients = [format_patient_record_for_client(p) for p in load_patients_cache() if str(p.get("created_by") or "") == str(user_id)]
     return jsonify({"success": True, "patients": cached_patients, "data": cached_patients})
 
 
@@ -2408,6 +2583,7 @@ def create_patient_endpoint():
     phone = data.get("phone") or data.get("phoneNumber") or ""
     diabetes_duration = int(data.get("diabetesDuration") or data.get("diabetes_duration") or 0)
     known_dr = bool(data.get("knownDR") or data.get("known_dr") or False)
+    user_id = resolve_authenticated_user_id(request)
 
     payload = {
         "patient_id": patient_id,
@@ -2418,23 +2594,27 @@ def create_patient_endpoint():
         "diabetes_duration": diabetes_duration,
         "known_dr": known_dr,
     }
+    if user_id:
+        payload["created_by"] = user_id
 
     headers = get_supabase_headers()
     if headers and SUPABASE_URL:
         try:
-            # 1. Check if patient already exists
-            check_resp = requests.get(f"{SUPABASE_URL}/rest/v1/patients?patient_id=eq.{patient_id}", headers=headers, timeout=5)
-            if check_resp.status_code == 200 and check_resp.json():
-                existing = check_resp.json()[0]
-                upsert_patient_cache(existing)
-                return jsonify({"success": True, "patient": existing, "data": existing, "persistedToSupabase": True})
+            # 1. Check if patient already exists for THIS user (by patient_id OR matching name+phone)
+            if user_id:
+                existing = resolve_patient_for_doctor(headers, user_id, patient_id, name, phone)
+                if existing:
+                    formatted_existing = format_patient_record_for_client(existing)
+                    upsert_patient_cache(formatted_existing)
+                    return jsonify({"success": True, "patient": formatted_existing, "data": formatted_existing, "persistedToSupabase": True})
 
-            # 2. Insert into public.patients
+            # 2. Insert into public.patients (with per-user scoped storage key on cross-user collision)
             inserted, err_info = supabase_insert_patient(headers, payload, request)
             if inserted:
-                print(f"[Supabase] Successfully inserted patient {patient_id} (ID: {inserted.get('id')})", flush=True)
-                upsert_patient_cache(inserted)
-                return jsonify({"success": True, "patient": inserted, "data": inserted, "persistedToSupabase": True})
+                formatted_inserted = format_patient_record_for_client(inserted)
+                print(f"[Supabase] Successfully inserted patient {formatted_inserted.get('patient_id')} (ID: {formatted_inserted.get('id')})", flush=True)
+                upsert_patient_cache(formatted_inserted)
+                return jsonify({"success": True, "patient": formatted_inserted, "data": formatted_inserted, "persistedToSupabase": True})
         except Exception as e:
             print(f"[Create Patient Warning] {e}", flush=True)
 
@@ -2556,11 +2736,16 @@ def save_screenings_cache(records):
 def get_screening_by_id_endpoint(screening_id):
     if request.method == "OPTIONS":
         return jsonify({"success": True}), 200
+    user_id = resolve_authenticated_user_id(request)
     headers = get_supabase_headers()
     if headers and SUPABASE_URL:
         try:
+            query_url = f"{SUPABASE_URL}/rest/v1/screening_sessions?id=eq.{screening_id}"
+            if user_id:
+                query_url += f"&doctor_id=eq.{user_id}"
+            query_url += "&select=id,doctor_id,patient_id,screening_type,eye_side,status,started_at,completed_at,created_at,patients(id,patient_id,name,age,gender,phone),screening_results(id,verdict,probability,severity,image_quality,measurements,model_output,model_name,model_version,clinical_summary,recommendations,review_status,created_at),screening_artifacts(id,artifact_type,bucket_id,storage_path,mime_type,file_size_bytes,created_at)&limit=1"
             resp = requests.get(
-                f"{SUPABASE_URL}/rest/v1/screening_sessions?id=eq.{screening_id}&select=id,doctor_id,patient_id,screening_type,eye_side,status,started_at,completed_at,created_at,patients(id,patient_id,name,age,gender,phone),screening_results(id,verdict,probability,severity,image_quality,measurements,model_output,model_name,model_version,clinical_summary,recommendations,review_status,created_at),screening_artifacts(id,artifact_type,bucket_id,storage_path,mime_type,file_size_bytes,created_at)&limit=1",
+                query_url,
                 headers=headers,
                 timeout=5
             )
@@ -2610,7 +2795,9 @@ def get_screening_by_id_endpoint(screening_id):
                 rec = {
                     "id": s.get("id"),
                     "session_id": s.get("id"),
-                    "patientId": pat.get("patient_id") or pat.get("id") or s.get("patient_id"),
+                    "doctorId": s.get("doctor_id"),
+                    "doctor_id": s.get("doctor_id"),
+                    "patientId": format_public_patient_id(pat.get("patient_id") or pat.get("id") or s.get("patient_id"), s.get("doctor_id")),
                     "patientDbId": pat.get("id") or s.get("patient_id"),
                     "patientName": pat.get("name") or "Patient information unavailable",
                     "patientAge": pat.get("age") or 50,
@@ -2738,6 +2925,8 @@ def get_screening_by_id_endpoint(screening_id):
     cached = load_screenings_cache()
     for rec in cached:
         if str(rec.get("id")) == str(screening_id) or str(rec.get("session_id")) == str(screening_id):
+            if user_id and str(rec.get("doctorId") or rec.get("doctor_id") or "") != str(user_id):
+                continue
             return jsonify({"success": True, "screening": rec, "data": rec})
     return jsonify({"success": False, "error": "Screening not found"}), 404
 
@@ -2747,11 +2936,19 @@ def get_screening_by_id_endpoint(screening_id):
 def get_screenings_endpoint():
     if request.method == "OPTIONS":
         return jsonify({"success": True}), 200
+    user_id = resolve_authenticated_user_id(request)
+    if not user_id:
+        return jsonify({"success": True, "screenings": [], "data": []})
+    type_filter = (request.args.get("type") or "").strip().lower()
     headers = get_supabase_headers()
     if headers and SUPABASE_URL:
         try:
+            url = f"{SUPABASE_URL}/rest/v1/screening_sessions?doctor_id=eq.{user_id}"
+            if type_filter:
+                url += f"&screening_type=eq.{type_filter}"
+            url += "&select=id,doctor_id,patient_id,screening_type,eye_side,status,started_at,completed_at,created_at,patients(id,patient_id,name,age,gender,phone),screening_results(id,verdict,probability,severity,image_quality,measurements,model_output,model_name,model_version,clinical_summary,recommendations,review_status,created_at),screening_artifacts(id,artifact_type,bucket_id,storage_path,mime_type,file_size_bytes,created_at)&order=created_at.desc"
             resp = requests.get(
-                f"{SUPABASE_URL}/rest/v1/screening_sessions?select=id,doctor_id,patient_id,screening_type,eye_side,status,started_at,completed_at,created_at,patients(id,patient_id,name,age,gender,phone),screening_results(id,verdict,probability,severity,image_quality,measurements,model_output,model_name,model_version,clinical_summary,recommendations,review_status,created_at),screening_artifacts(id,artifact_type,bucket_id,storage_path,mime_type,file_size_bytes,created_at)&order=created_at.desc",
+                url,
                 headers=headers,
                 timeout=15
             )
@@ -2799,7 +2996,9 @@ def get_screenings_endpoint():
                     rec = {
                         "id": s.get("id"),
                         "session_id": s.get("id"),
-                        "patientId": pat.get("patient_id") or pat.get("id") or s.get("patient_id"),
+                        "doctorId": s.get("doctor_id"),
+                        "doctor_id": s.get("doctor_id"),
+                        "patientId": format_public_patient_id(pat.get("patient_id") or pat.get("id") or s.get("patient_id"), s.get("doctor_id")),
                         "patientDbId": pat.get("id") or s.get("patient_id"),
                         "patientName": pat.get("name") or "Patient information unavailable",
                         "patientAge": pat.get("age") or 50,
@@ -2919,13 +3118,19 @@ def get_screenings_endpoint():
                         }
                     }
                     formatted.append(rec)
-                if formatted or SUPABASE_SERVICE_ROLE_KEY:
-                    save_screenings_cache(formatted)
-                    return jsonify({"success": True, "screenings": formatted, "data": formatted})
+                if not type_filter:
+                    existing_cache = load_screenings_cache()
+                    other_users = [c for c in existing_cache if str(c.get("doctorId") or c.get("doctor_id") or "") != str(user_id)]
+                    save_screenings_cache(formatted + other_users)
+                return jsonify({"success": True, "screenings": formatted, "data": formatted})
         except Exception as e:
             print(f"[Get Screenings Warning] {e}")
-    # Return local cache if available on timeout or error
-    cached = load_screenings_cache()
+    # Return local cache scoped to this user if available on timeout or error
+    cached = [
+        c for c in load_screenings_cache()
+        if str(c.get("doctorId") or c.get("doctor_id") or "") == str(user_id)
+        and (not type_filter or str(c.get("screeningType") or c.get("screening_type") or "").lower() == type_filter)
+    ]
     if cached:
         return jsonify({"success": True, "screenings": cached, "data": cached})
     return jsonify({"success": True, "screenings": [], "data": []})
